@@ -104,7 +104,7 @@ spec:
               value: anthropic:claude-opus-5-5
             # Offered in the chat picker; each needs its provider's API key below.
             - name: CHAT_MODELS
-              value: openai:gpt-6.1-sol,openai:gpt-6-astra,anthropic:claude-opus-5-5,anthropic:claude-fable-5-1
+              value: openai:gpt-6.2-sol,openai:gpt-6.3-astra,anthropic:claude-opus-5-5,anthropic:claude-fable-5-2
             - name: MCP_SERVER_URL
               value: http://intervals-mcp-service:8000/mcp
             - name: SIGNAL_API_URL
