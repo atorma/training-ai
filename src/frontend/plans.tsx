@@ -124,7 +124,7 @@ function WeekView({ plan, weekStart }: { plan: Plan; weekStart: string }) {
       : "";
   return (
     <section
-      className="flex flex-col gap-2"
+      className="flex flex-col gap-2 md:gap-4"
       aria-label={`Week of ${weekStart}`}
     >
       <h4 className="text-sm font-medium">
@@ -132,7 +132,7 @@ function WeekView({ plan, weekStart }: { plan: Plan; weekStart: string }) {
         {week?.label ? ` · ${week.label}` : ""}
         {hours}
       </h4>
-      <div className="grid gap-2 md:grid-cols-7">
+      <div className="grid gap-2 md:gap-4">
         {WEEKDAYS.map((name, index) => {
           const date = addDays(weekStart, index);
           const [month, day] = date.slice(5).split("-");
