@@ -135,6 +135,7 @@ function WeekView({ plan, weekStart }: { plan: Plan; weekStart: string }) {
       <div className="grid gap-2 md:grid-cols-7">
         {WEEKDAYS.map((name, index) => {
           const date = addDays(weekStart, index);
+          const [month, day] = date.slice(5).split("-");
           const inRange = date >= plan.start_date && date <= plan.end_date;
           const sessions = plan.sessions.filter((s) => s.date === date);
           return (
@@ -144,7 +145,7 @@ function WeekView({ plan, weekStart }: { plan: Plan; weekStart: string }) {
               aria-label={date}
             >
               <div className="text-muted-foreground text-xs">
-                {name} {date.slice(5)}
+                {name} {day}.{month}.
               </div>
               {sessions.length === 0 ? (
                 <div className="text-muted-foreground text-xs">
