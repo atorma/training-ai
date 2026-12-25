@@ -55,6 +55,7 @@ def create_summary_agent(config: Config) -> Agent[SummaryDeps, str]:
     mcp_server = MCPToolset(
         config.mcp_server_url,
         headers=config.mcp_headers(),
+        id="training-data",
     )
     base_instructions = os.getenv("BASE_INSTRUCTIONS", DEFAULT_BASE_INSTRUCTIONS)
     agent = Agent[SummaryDeps, str](

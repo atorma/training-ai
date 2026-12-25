@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from pydantic_ai import Agent, models
-from pydantic_ai.messages import BinaryContent, ModelMessagesTypeAdapter
+from pydantic_ai.messages import BinaryContent, is_retry
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from starlette.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
@@ -73,6 +73,23 @@ async def respond(messages, info):
     if prompts[-1] == "Use shared memory today":
         context = json.loads(info.instructions.split("CONTEXT (JSON data): ")[1])
         yield "Shared context: " + " | ".join(e["statement"] for e in context["entries"])
+        return
+    if prompts[-1] == "Remember something I did not say":
+        if any(is_retry(p) for p in messages[-1].parts):
+            yield "Nothing was saved."
+            return
+        yield {
+            0: DeltaToolCall(
+                name="record_memory",
+                json_args=json.dumps(
+                    {
+                        "data": examples["Remember synthetic ankle soreness"],
+                        "quote": "Not in the message",
+                    }
+                ),
+                tool_call_id="browser-rejected",
+            )
+        }
         return
     if prompts[-1] == "Move Tuesday's swim to Thursday":
         if not returned:
@@ -156,19 +173,26 @@ async def seed_plans(request):
 
 async def compatibility_thread(request):
     # Test-only fixture provisioning; use the actual thread APIs for rendering and continuation.
-    fixture = (
-        Path(__file__).with_name("fixtures").joinpath("messages-pydantic-ai-2.json").read_bytes()
-    )
-    messages = ModelMessagesTypeAdapter.validate_json(fixture)
+    fixture = Path(__file__).with_name("fixtures").joinpath("messages-pydantic-ai-2.json")
+    payloads = json.loads(fixture.read_bytes())
     store = app.state.conversation_store
     thread = store.create_thread()
-    run = store.start_run(thread["id"], messages[0].parts[0].content, model="test")
+    prompt = payloads[0]["parts"][0]["content"]
+    run = store.start_run(thread["id"], prompt, model="test")
     with store.connection() as db:
+        # Raw rows: finish_run would rewrite the older message format.
         db.execute(
             "UPDATE messages SET payload=? WHERE thread_id=? AND sequence=1",
-            (json.dumps(json.loads(fixture)[0], ensure_ascii=False), thread["id"]),
+            (json.dumps(payloads[0], ensure_ascii=False), thread["id"]),
         )
-    store.finish_run(run["id"], "completed", messages[1:])
+        db.executemany(
+            "INSERT INTO messages (thread_id, sequence, payload) VALUES (?, ?, ?)",
+            [
+                (thread["id"], sequence, json.dumps(payload, ensure_ascii=False))
+                for sequence, payload in enumerate(payloads[1:], 2)
+            ],
+        )
+    store.finish_run(run["id"], "completed")
     return JSONResponse(thread)
 
 

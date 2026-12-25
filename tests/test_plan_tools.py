@@ -7,7 +7,7 @@ from datetime import date
 import pytest
 from fictional_pdf import build_pdf, plan_pdf
 from plan_fixtures import block_content, gym_content
-from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelResponse, ToolCallPart, is_retry
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from starlette.testclient import TestClient
 from test_conversation_api import create_thread, wait_for_status
@@ -41,7 +41,8 @@ def latest_prompt(messages):
 
 
 def tool_return(messages):
-    return next((p for p in messages[-1].parts if p.part_kind == "tool-return"), None)
+    parts = messages[-1].parts
+    return next((p for p in parts if p.part_kind == "tool-return" and not is_retry(p)), None)
 
 
 class Script:
@@ -66,7 +67,7 @@ class Script:
         prompt = latest_prompt(messages)
         returned = tool_return(messages)
         ids = ATTACHMENT.findall(prompt)
-        retry = next((p for p in messages[-1].parts if p.part_kind == "retry-prompt"), None)
+        retry = next((p for p in messages[-1].parts if is_retry(p)), None)
         if retry is not None:
             yield "Result: " + json.dumps({"retry": retry.content})
             return

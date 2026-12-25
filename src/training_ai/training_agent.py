@@ -25,6 +25,7 @@ def create_conversation_agent(config: Config) -> Agent:
     mcp_server = MCPToolset(
         config.mcp_server_url,
         headers=config.mcp_headers(),
+        id="training-data",
     )
     base_instructions = os.getenv("BASE_INSTRUCTIONS", BASE_INSTRUCTIONS)
     timezone = ZoneInfo(config.timezone)

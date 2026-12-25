@@ -8,6 +8,8 @@ export type Thread = {
 };
 export type Part = {
   part_kind: string;
+  /** Set on tool returns; "retried" when the tool rejected the call and the model had to repeat it. */
+  outcome?: string;
   timestamp?: string | null;
   content?: unknown;
   tool_call_id?: string;

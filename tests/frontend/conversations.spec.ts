@@ -541,6 +541,30 @@ test("frozen historical messages render with reasoning, tool retry results and o
   ).toBeVisible();
 });
 
+test("a tool call the tool rejected is shown as failed after the response is saved", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page
+    .getByRole("textbox", { name: "Message" })
+    .fill("Remember something I did not say");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(
+    page.getByText("Nothing was saved.", { exact: true }),
+  ).toBeVisible();
+  await expect(page).toHaveURL(/thread=/);
+  // Reloading renders the saved messages, not the live stream.
+  await page.reload();
+  await expect(
+    page.getByText("Nothing was saved.", { exact: true }),
+  ).toBeVisible();
+  const groups = page.locator('[data-slot="tool-group-trigger"]');
+  for (const group of await groups.all()) await group.click();
+  await expect(
+    page.locator('[data-slot="tool-fallback-trigger-label"]'),
+  ).toContainText("Failed tool");
+});
+
 test("mobile conversation sheet switches threads, closes on navigation and opens memory", async ({
   page,
 }) => {

@@ -1,10 +1,12 @@
 import asyncio
+import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.messages import ModelResponse, TextPart, is_retry
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 from starlette.testclient import TestClient
@@ -174,6 +176,57 @@ def test_failed_response_can_be_retried(tmp_path):
             detail["messages"][-1]["payload"]["parts"][0]["content"]
             == "Remember this | Next question"
         )
+
+
+def test_thread_saved_by_an_older_pydantic_ai_continues(tmp_path):
+    """Rows exactly as pydantic-ai 2.55 saved them: signed reasoning and rejected tool calls."""
+    fixture = Path(__file__).with_name("fixtures").joinpath("messages-pydantic-ai-2.55.json")
+    saved = json.loads(fixture.read_text())
+    prompt = saved[0]["parts"][0]["content"]
+    path = tmp_path / "chat.sqlite3"
+    store = ConversationStore(path)
+    store.initialize()
+    thread_id = store.create_thread()["id"]
+    run = store.start_run(thread_id, prompt, model="test")
+    # Raw rows: saving through finish_run would write them in the current version's format.
+    with store.connection() as db:
+        db.execute(
+            "UPDATE messages SET payload = ? WHERE thread_id = ? AND sequence = 1",
+            (json.dumps(saved[0]), thread_id),
+        )
+        db.executemany(
+            "INSERT INTO messages (thread_id, sequence, payload) VALUES (?, ?, ?)",
+            [(thread_id, i, json.dumps(payload)) for i, payload in enumerate(saved[1:], 2)],
+        )
+    store.finish_run(run["id"], "completed")
+    requests = []
+
+    async def respond(messages, info):
+        requests.append(messages)
+        return ModelResponse(parts=[TextPart("Rest tomorrow.")])
+
+    agent = Agent(FunctionModel(stream_function=stream_response(respond)))
+    with TestClient(create_conversation_app(agent, path)) as client:
+        endpoint = f"/api/threads/{thread_id}"
+        assert [m["payload"] for m in client.get(endpoint).json()["messages"]] == saved
+        client.post(endpoint + "/messages", json={"text": "And tomorrow?"})
+        detail = wait_for_status(client, thread_id)
+    assert last_reply(detail) == "Rest tomorrow."
+    assert [m["payload"] for m in detail["messages"][: len(saved)]] == saved
+
+    parts = [part for message in requests[0] for part in message.parts]
+    prompts = [p.content for p in parts if p.part_kind == "user-prompt"]
+    assert prompts == [prompt, "And tomorrow?"]
+    assert [p.signature for p in parts if p.part_kind == "thinking"] == [
+        "fictional-signature-1",
+        "fictional-signature-2",
+    ]
+    calls = [p.tool_call_id for p in parts if p.part_kind == "tool-call"]
+    results = [p for p in parts if p.part_kind == "tool-return"]
+    assert calls == [p.tool_call_id for p in results]
+    # One call failed validation and one was rejected by the tool; the third succeeded.
+    assert [is_retry(p) for p in results] == [True, True, False]
+    assert "valid date" in str(results[0].content) and "try the next one" in results[1].content
 
 
 def test_invalid_requests_do_not_mutate_history(tmp_path):

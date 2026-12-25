@@ -83,7 +83,9 @@ function messages(detail: Detail | null): ThreadMessageLike[] {
               p.tool_call_id,
               {
                 result: p.content,
-                isError: p.part_kind === "retry-prompt",
+                // Messages saved before pydantic-ai 2.83 hold rejected calls as retry prompts.
+                isError:
+                  p.part_kind === "retry-prompt" || p.outcome === "retried",
               },
             ] as const,
         ),

@@ -33,6 +33,14 @@ An offline spike against a fake provider endpoint (no API calls) established:
 - With `cache: True`, cache points sit after the tools, after the fixed text and after the
   appended blocks, and the message history is cached automatically.
 
+Task group 2 added, checked offline for the deployed models and `gpt-6.1-sol`:
+
+- A changed block is sent as a line-by-line diff against its previous value when the diff is shorter
+  than the full text, and in full otherwise. The library has no setting for this.
+- The deployed models receive changes as system messages. `gpt-6.1-sol` has no system role inside
+  the conversation, so it receives them as tagged user text, and by default the library adds an
+  explanation of the tag to the start of the instructions at the first change.
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -85,7 +93,8 @@ Alternatives considered:
 
 ### Observations split by recording day
 
-A changed block is appended in full and its earlier copies stay in the history. Observations are
+A changed memory block is appended in full (see Memory blocks are one line of JSON) and its earlier
+copies stay in the history. Observations are
 by far the most frequently recorded kind of memory: not on most messages, but often within a
 conversation. A single observations block of up to 4,000 characters would be appended again each
 time, and its stale copies would take up the history window.
@@ -113,6 +122,35 @@ the day.
 Alternatives considered: freezing observations until the next restart, which would hide what
 was said in another thread the same day; and only lowering the budget, which keeps the re-send
 on every message.
+
+### Memory blocks are one line of JSON
+
+Each memory block keeps today's format: compact JSON on a single line, with all fields. A
+change to a single line makes the diff hold both the old and the new line, so it is always longer
+than the full text and the library sends the full text. The model always has a complete current
+block and never has to apply a diff to an earlier one. Entries also keep the shape the memory
+tools return, so the model can match IDs and revisions.
+
+Line breaks between entries, or indented JSON, would turn on diffs without any error, so a test
+guards the format.
+
+The plan pointer is plain text over several lines and may arrive as a diff. It is short, and the
+diff shows the changed lines in full.
+
+Alternatives considered:
+
+- One JSON object per line: about a quarter fewer characters on a day with six observations from
+  other threads, small against the history budget. The model would have to combine the block with
+  every later diff, and the library's text on replacing blocks does not explain diffs.
+- Plain text lines: about 5% smaller than JSON, and a different shape from the memory tools' results.
+- Leaving out empty fields: smaller, but a change to the format this change does not need.
+
+### The tag explanation is always sent
+
+The chat sets the model setting `framing_announcement="always"`. A model without a system role inside
+the conversation then gets the explanation of the tag from the first request, instead of having the
+start of its instructions rewritten at the first change. The setting is the same for every model: the
+requests of the four deployed models are identical with and without it.
 
 ### The run's user message is saved as returned
 
@@ -302,8 +340,8 @@ they stay in the message JSON.
   request per thread on its next message; threads idle that long have a cold cache anyway.
 - [The fingerprint adds a tool listing before each run] → Served from the toolset's cache after
   the first call.
-- [Unverified by the spike] → How changes render for the OpenAI models, attachments in the new
-  save path, and the real provider's behaviour. Each has a task; the live check needs approval.
+- [Unverified by the spike] → Attachments in the new save path, and the real provider's behaviour.
+  Each has a task; the live check needs approval.
 
 ## Migration Plan
 

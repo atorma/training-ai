@@ -5,7 +5,7 @@ import json
 
 import pytest
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessagesTypeAdapter, is_retry
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from starlette.testclient import TestClient
 from test_conversation_api import create_thread, wait_for_status
@@ -21,7 +21,7 @@ def latest_prompt(messages):
 
 def latest_return(messages):
     parts = messages[-1].parts
-    return next((p for p in parts if p.part_kind == "tool-return"), None)
+    return next((p for p in parts if p.part_kind == "tool-return" and not is_retry(p)), None)
 
 
 def synthetic_agent(stream):
@@ -134,7 +134,7 @@ def test_corrected_and_forgotten_history_is_preserved_with_current_context(tmp_p
 
 def test_tool_validation_rejects_fabricated_source(tmp_path):
     async def respond(messages, info):
-        if any(p.part_kind == "retry-prompt" for p in messages[-1].parts):
+        if any(is_retry(p) for p in messages[-1].parts):
             yield "Cannot record unsupported content"
         else:
             yield tool(

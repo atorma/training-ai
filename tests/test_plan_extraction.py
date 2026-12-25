@@ -11,7 +11,7 @@ from fictional_pdf import build_pdf
 from plan_fixtures import block_content
 from pydantic_ai import BinaryContent, ModelRetry
 from pydantic_ai.exceptions import ModelHTTPError, UnexpectedModelBehavior
-from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelResponse, ToolCallPart, is_retry
 from pydantic_ai.models import override_allow_model_requests
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import FunctionModel
@@ -73,7 +73,7 @@ def test_invalid_structured_output_fails_after_retries():
     def respond(messages, info):
         calls.append(1)
         if len(calls) > 1:
-            assert any(p.part_kind == "retry-prompt" for p in messages[-1].parts)
+            assert any(is_retry(p) for p in messages[-1].parts)
         return ModelResponse(parts=[ToolCallPart("final_result", {"title": ""}, f"c{len(calls)}")])
 
     agent = create_extraction_agent(FunctionModel(respond))

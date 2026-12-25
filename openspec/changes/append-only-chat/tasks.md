@@ -2,23 +2,23 @@
 
 ## 1. Upgrade pydantic-ai
 
-- [ ] 1.1 Pin `pydantic-ai` and `pydantic-ai-slim[web]` to 2.83.0, relock, and fix what the
+- [x] 1.1 Pin `pydantic-ai` and `pydantic-ai-slim[web]` to 2.83.0, relock, and fix what the
   upgrade breaks (provider SDK majors, test models, streaming events, the Vercel AI adapter)
   without changing behaviour; give the tool server's toolset an `id`, which 2.83 needs for the
   server's own instructions; verify `make lint`, `make test` and `make test-e2e` pass
-- [ ] 1.2 Add a test in `tests/test_conversation_api.py` that loads a message payload saved by
+- [x] 1.2 Add a test in `tests/test_conversation_api.py` that loads a message payload saved by
   2.55 (fixture copied from the current format, fictional content) and continues the thread;
   verify it passes
 
 ## 2. Verify library behaviour the design relies on
 
-- [ ] 2.1 Add `tests/test_append_context.py` with a function model that records its requests:
+- [x] 2.1 Add `tests/test_append_context.py` with a function model that records its requests:
   a named append block keeps its first value in the instructions and a changed value arrives as
   a later system part; verify it passes
-- [ ] 2.2 In the same file, verify that with two snapshot parts in the history the library
+- [x] 2.2 In the same file, verify that with two snapshot parts in the history the library
   continues from the latest, and that with none it takes a new snapshot and ignores older change
   parts
-- [ ] 2.3 In the same file, verify how a changed block is rendered for an OpenAI model and an
+- [x] 2.3 In the same file, verify how a changed block is rendered for an OpenAI model and an
   Anthropic model by mapping a history with a change part offline (no network); record the
   result in `docs/application-components.md`
 
@@ -29,22 +29,29 @@
   tool call carry identical instructions while the patched clock advances
 - [ ] 3.2 Replace the clock, plan pointer and memory context instructions with the named append
   blocks `current-turn`, `current-plan`, `constraints-and-goals`, `earlier-observations`,
-  `todays-observations`, `referenced-memories` and `withdrawn-memories`, computed once per run; move
-  the memory read and write instructions to the fixed text; verify existing assertions on context
+  `todays-observations`, `referenced-memories` and `withdrawn-memories`, computed once per run; keep
+  each memory block as compact JSON on one line with all fields; move the memory read and write
+  instructions to the fixed text; verify existing assertions on context
   content in `tests/test_memory_agent.py`, `tests/test_plan_context.py` and
   `tests/test_training_agent.py` pass against the new blocks
-- [ ] 3.3 Split recent observations by recording day into `earlier-observations` and
+- [ ] 3.3 Verify with an API test in `tests/test_memory_agent.py` that correcting one of several
+  goals in another thread makes the thread's next request carry `constraints-and-goals` as complete,
+  parseable JSON and not as a diff
+- [ ] 3.4 Set `framing_announcement="always"` for the chat agent; verify in
+  `tests/test_append_context.py` that with the application's settings every listed model, including
+  `openai:gpt-6.1-sol`, keeps the same request prefix after a change
+- [ ] 3.5 Split recent observations by recording day into `earlier-observations` and
   `todays-observations`, each limited by `MEMORY_OBSERVATION_BUDGET`, and leave entries whose
   current revision was recorded from a still-sent message of the thread out of `todays-observations`
   and `referenced-memories`; verify with tests in `tests/test_memory_context.py` for the day
   rollover, an observation recorded in the thread, one recorded in another thread, one corrected in
   another thread, and a goal recorded in the thread
-- [ ] 3.4 Verify with an API test in `tests/test_memory_agent.py` that a thread in which the
+- [ ] 3.6 Verify with an API test in `tests/test_memory_agent.py` that a thread in which the
   assistant records an observation on each of three messages receives no memory update after the
   first request
-- [ ] 3.5 Add the retry-after-midnight case for the new clock and pointer to
+- [ ] 3.7 Add the retry-after-midnight case for the new clock and pointer to
   `tests/test_training_agent.py` and `tests/test_plan_context.py`; verify they pass
-- [ ] 3.6 Update `docs/application-components.md` and `docs/shared-training-memory.md` to
+- [ ] 3.8 Update `docs/application-components.md` and `docs/shared-training-memory.md` to
   describe the blocks; verify `make lint` passes
 
 ## 4. Save the run's user message and derive the context start

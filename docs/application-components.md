@@ -120,6 +120,32 @@ flowchart LR
 - On narrow screens, navigation opens in a modal drawer; thread actions use a compact popover.
 - Uvicorn allows five seconds for graceful shutdown before cancelling open SSE connections.
 
+## Appended instruction blocks
+
+pydantic-ai can append a changed instruction block to the conversation instead of rewriting the
+instructions (`on_change="append"`). The chat does not use this yet. The behaviour below was
+checked offline against the pinned version, and
+[test_append_context.py](../tests/test_append_context.py) fails if an upgrade changes it.
+
+- A block's first value stays in the instructions, as
+  `<pyai:context id="agent:<block name>">…</pyai:context>`. The model sees the block name.
+- A changed value follows the user message it came with. Unchanged blocks are not sent again.
+- The change is the full new value, or a unified diff against the previous value in a
+  `<pyai:context_diff>` element when the diff is shorter. The library offers no setting for this.
+- The snapshot and the changes are saved as parts of the user message that starts the run.
+
+| Model | How a change is sent |
+| --- | --- |
+| `anthropic:claude-opus-5-5`, `anthropic:claude-fable-5-2` | A `system` message after the user message |
+| `openai:gpt-6.2-sol`, `openai:gpt-6.3-astra` | A `system` input item after the user message |
+| `openai:gpt-6.1-sol` | A `user` input item, wrapped in `<system verified>…</system>` |
+
+`openai:gpt-6.1-sol` has no system role inside the conversation, so the library also explains the
+tag at the start of the instructions. By default it adds that text at the first change, which
+rewrites the start of the request once per thread. With the model setting
+`framing_announcement="always"` it is there from the first request, and every request extends the
+previous one. The other models listed get no such text.
+
 ## Chat attachments
 
 Attachment bytes are addressed by SHA-256 under `<sha[0:2]>/<sha>` in one of two stores,
