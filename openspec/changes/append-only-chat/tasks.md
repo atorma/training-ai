@@ -1,0 +1,127 @@
+# Tasks
+
+## 1. Upgrade pydantic-ai
+
+- [ ] 1.1 Pin `pydantic-ai` and `pydantic-ai-slim[web]` to 2.83.0, relock, and fix what the
+  upgrade breaks (provider SDK majors, test models, streaming events, the Vercel AI adapter)
+  without changing behaviour; give the tool server's toolset an `id`, which 2.83 needs for the
+  server's own instructions; verify `make lint`, `make test` and `make test-e2e` pass
+- [ ] 1.2 Add a test in `tests/test_conversation_api.py` that loads a message payload saved by
+  2.55 (fixture copied from the current format, fictional content) and continues the thread;
+  verify it passes
+
+## 2. Verify library behaviour the design relies on
+
+- [ ] 2.1 Add `tests/test_append_context.py` with a function model that records its requests:
+  a named append block keeps its first value in the instructions and a changed value arrives as
+  a later system part; verify it passes
+- [ ] 2.2 In the same file, verify that with two snapshot parts in the history the library
+  continues from the latest, and that with none it takes a new snapshot and ignores older change
+  parts
+- [ ] 2.3 In the same file, verify how a changed block is rendered for an OpenAI model and an
+  Anthropic model by mapping a history with a change part offline (no network); record the
+  result in `docs/application-components.md`
+
+## 3. Context blocks and the per-run clock
+
+- [ ] 3.1 Read the date and time once when a run starts and carry it in the run's dependencies;
+  verify with a test in `tests/test_training_agent.py` that two model requests of one run with a
+  tool call carry identical instructions while the patched clock advances
+- [ ] 3.2 Replace the clock, plan pointer and memory context instructions with the named append
+  blocks `current-turn`, `current-plan`, `constraints-and-goals`, `earlier-observations`,
+  `todays-observations`, `referenced-memories` and `withdrawn-memories`, computed once per run; move
+  the memory read and write instructions to the fixed text; verify existing assertions on context
+  content in `tests/test_memory_agent.py`, `tests/test_plan_context.py` and
+  `tests/test_training_agent.py` pass against the new blocks
+- [ ] 3.3 Split recent observations by recording day into `earlier-observations` and
+  `todays-observations`, each limited by `MEMORY_OBSERVATION_BUDGET`, and leave entries whose
+  current revision was recorded from a still-sent message of the thread out of `todays-observations`
+  and `referenced-memories`; verify with tests in `tests/test_memory_context.py` for the day
+  rollover, an observation recorded in the thread, one recorded in another thread, one corrected in
+  another thread, and a goal recorded in the thread
+- [ ] 3.4 Verify with an API test in `tests/test_memory_agent.py` that a thread in which the
+  assistant records an observation on each of three messages receives no memory update after the
+  first request
+- [ ] 3.5 Add the retry-after-midnight case for the new clock and pointer to
+  `tests/test_training_agent.py` and `tests/test_plan_context.py`; verify they pass
+- [ ] 3.6 Update `docs/application-components.md` and `docs/shared-training-memory.md` to
+  describe the blocks; verify `make lint` passes
+
+## 4. Save the run's user message and derive the context start
+
+- [ ] 4.1 Save all messages from the run's user message on when a run completes: update the
+  existing row and insert the rest in one transaction, with attachment bytes removed; verify
+  with an API test in `tests/test_conversation_api.py` that the saved user message keeps its
+  text and timestamp and holds a snapshot part, and with one in `tests/test_attachment_api.py`
+  that no attachment bytes are saved
+- [ ] 4.2 When loading a thread for a run, pass only the latest snapshot part and remove
+  reasoning parts from turns before it; verify with an API test over three messages with a tool
+  call that each request extends the previous one (same instructions, earlier messages
+  unchanged, changed blocks after the latest user message, unchanged blocks absent)
+- [ ] 4.3 Verify with an API test that a thread saved without snapshot parts continues: earlier
+  turns are replayed without reasoning and the request carries the context in full
+- [ ] 4.4 Verify with an API test that a failed run leaves the user message unchanged and that
+  its retry sends the same request shape
+
+## 5. History window
+
+- [ ] 5.1 Add the migration for `threads.history_start_sequence` and
+  `threads.context_fingerprint` with `ck_threads_history_start_sequence` and
+  `ck_threads_context_fingerprint`; extend `tests/schema_checks.py` expectations and update
+  `docs/data-model.md`; verify `make test` passes and the app starts on a copy of a local
+  database
+- [ ] 5.2 Select history from the stored start, move it to half the budget when the budget is
+  exceeded, and save it with the run's messages; raise the default of
+  `CONVERSATION_HISTORY_BUDGET` to 200,000 in config, `.env.example`, `README.md` and
+  `docs/shared-training-memory.md`; verify with tests in `tests/test_conversation_context.py`
+  for a thread under the budget, a cut, the window staying put on the next message, and a cut in
+  a failed run followed by a retry
+- [ ] 5.3 Exclude saved instruction text and snapshot parts from the history cost; verify with a
+  test in `tests/test_conversation_context.py`
+
+## 6. Context restarts
+
+- [ ] 6.1 Restart the context when the run moves the history start; verify with an API test
+  that the request after a cut has no earlier reasoning and carries the context in full, and
+  that the following request extends it
+- [ ] 6.2 Restart when an entry was forgotten after the context's time; verify with API tests in
+  `tests/test_memory_api.py` or `tests/test_memory_agent.py` for a forget in another thread, a
+  forget during a run (no restart until the next message), and a forgotten entry that a replayed
+  tool result references (withdrawal notice present)
+- [ ] 6.3 Restart on the message after a turn with attachments; verify with an API test in
+  `tests/test_attachment_api.py` that the request carries the placeholder, the context in full
+  and no earlier reasoning
+- [ ] 6.4 Add constraints and goals that were recorded before the context's time and ended or closed
+  after it to `referenced-memories`; verify with tests in `tests/test_memory_context.py` for a goal
+  closed and a constraint ended in another thread, and that an entry recorded and closed after the
+  context's time is not added
+- [ ] 6.5 Compute the context fingerprint from the fixed instructions and all tool definitions
+  when a run starts, save it with the run's messages when the run took a snapshot, and restart
+  when it differs from the stored one; verify with API tests in `tests/test_conversation_api.py`
+  that a thread restarts after the fixed instructions change, after the tool server lists a
+  different tool, and not when both are unchanged
+- [ ] 6.6 Verify with a test using a fake provider endpoint that a rejected-reasoning response
+  on `anthropic:claude-fable-5-2` is retried and the run completes; no network access
+- [ ] 6.7 Update `docs/application-components.md` with the restart conditions and the fingerprint
+  and `docs/shared-training-memory.md` with the forgetting behaviour; verify `make lint` passes
+
+## 7. History start marker
+
+- [ ] 7.1 Report `history_start_sequence` in thread detail when set; verify with an API test in
+  `tests/test_conversation_api.py` for a cut thread and a short thread
+- [ ] 7.2 Show the marker in the thread view before the first included message; verify with a
+  Playwright test that opens a thread past a small configured budget and sees the marker, and
+  that a short thread shows none (`make test-e2e`)
+- [ ] 7.3 Describe the marker in `docs/frontend-backend.md`; verify `make lint` passes
+
+## 8. Integration checks
+
+- [ ] 8.1 Run `make lint`, `make test` and `make test-e2e`; verify all pass
+- [ ] 8.2 With the user's explicit approval for paid model use, run one local thread on
+  `anthropic:claude-fable-5-2` through three messages with a tool call, a forget and an
+  attachment; verify no request is rejected and that later messages report cache reads
+
+## Workflow follow-up
+
+- The user tests the feature branch before any spec sync or archive.
+- Deployment needs the user's explicit approval; rollback is a restore of the pre-upgrade backup.

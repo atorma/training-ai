@@ -1,0 +1,317 @@
+# Design
+
+## Context
+
+See proposal.md for the motivation. The facts that shape the approach:
+
+- pydantic-ai 2.55 re-renders every `@agent.instructions` function on each model request. The
+  clock function returns the time to the second, so the system prompt differs between the two
+  requests of a single tool call.
+- Turn preparation rebuilds the memory context for every message and puts it in the
+  instructions. It also re-selects the newest turns that fit the history budget, so a thread
+  over the budget loses its oldest turn on each message.
+- A turn's attachments are sent as bytes in that turn and as placeholders afterwards, which
+  edits an earlier message.
+- The user message is saved before the run and passed as the last item of the history. After the
+  run, only `new_messages()` is saved. Failed runs save nothing.
+- pydantic-ai 2.83 adds `on_change='append'` for named instruction blocks. A block's first value
+  stays in the system prompt; later values are appended to the history as system messages. The
+  library records a snapshot part (the block values and a digest of the fixed text) and change
+  parts inside the request messages, and reads them back from the history on the next run.
+
+An offline spike against a fake provider endpoint (no API calls) established:
+
+- The snapshot and change parts are attached to the last request of the history, which is the
+  already-saved user message. Saving only `new_messages()` loses them and the system prompt is
+  rewritten every turn. Saving that message as the run returns it makes turns append-only.
+- When the history holds no snapshot, the library takes a new one at the current message with
+  current values. Change parts older than the snapshot are not sent.
+- 2.83 retries a rejected request for `claude-fable-5-2` with the provider's option to drop
+  mismatched reasoning. While old reasoning stays in the history, every later request is rejected
+  first and retried. With reasoning stripped from the turns before the snapshot, no request was
+  rejected.
+- With `cache: True`, cache points sit after the tools, after the fixed text and after the
+  appended blocks, and the message history is cached automatically.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- No model-specific code in the app: the same request shape serves every configured model.
+- The library owns the bookkeeping of what a thread has been told; the app stores only what the
+  library cannot know.
+- Every edit to earlier content happens at one well-defined point, a context restart.
+
+**Non-Goals:**
+
+- Summarising dropped turns.
+- Scrubbing forgotten text from saved messages.
+- Choosing cache lifetimes.
+
+## Decisions
+
+### Context as named append blocks
+
+The fixed part of the instructions is the base instructions plus the memory read and write
+instructions. Everything that varies becomes a named block registered with
+`on_change='append'`:
+
+| Block | Content | Changes |
+| --- | --- | --- |
+| `current-turn` | Date and time, the message's source date and time zone, retry receipts | Every run |
+| `current-plan` | Plan pointer | About daily, or after a plan edit |
+| `constraints-and-goals` | Applicable constraints and open goals | Rarely |
+| `earlier-observations` | Recent observations recorded before today | About daily |
+| `todays-observations` | Observations recorded today, outside this thread's sent turns | When another thread records one |
+| `referenced-memories` | Current revisions of other entries the thread knows | Rarely |
+| `withdrawn-memories` | Content-free notices for forgotten entries | Rarely |
+
+The names are descriptive because the model sees them: the library wraps each block in an
+element that carries the name. A name is also the block's identity. Renaming one later makes the
+library treat it as a new block and take a new snapshot, so the names are chosen once.
+
+All block values are computed once, when the run starts, and carried in the run's dependencies.
+The instruction functions only return those values, so nothing changes between the requests of
+a run. An entry appears in at most one block, as today.
+
+Alternatives considered:
+
+- Per-turn context written by the app as system messages: the same idea, with bookkeeping the
+  library already provides.
+- Memory and plans as tools only: the assistant would have to decide to look, and would guess
+  more often.
+- Sending the provider's "drop mismatched reasoning" option on every request: model-specific,
+  and loses reasoning on every turn.
+
+### Observations split by recording day
+
+A changed block is appended in full and its earlier copies stay in the history. Observations are
+by far the most frequently recorded kind of memory: not on most messages, but often within a
+conversation. A single observations block of up to 4,000 characters would be appended again each
+time, and its stale copies would take up the history window.
+
+So observations are split by the day their current revision was recorded, in `TIMEZONE`:
+
+- `earlier-observations` holds those recorded before the run's today. Within a day it changes only
+  when an older observation is corrected.
+- `todays-observations` holds those recorded today, except those recorded from a message of this
+  thread that is still sent. The thread's transcript already shows them, as the tool call that saved
+  them.
+
+`referenced-memories` leaves out entries on the same ground: when an entry's current revision was
+recorded from a message of this thread that is still sent, the transcript already holds the current
+revision. Without this, each observation the thread records would enter `referenced-memories`
+through the history lookup and re-send that block.
+
+`constraints-and-goals` is always complete, including goals and constraints the thread recorded
+itself. It is small and changes rarely.
+
+Each of the two observation blocks is limited by `MEMORY_OBSERVATION_BUDGET` on its own. A shared
+limit would shrink `earlier-observations` as `todays-observations` grows, and so re-send it during
+the day.
+
+Alternatives considered: freezing observations until the next restart, which would hide what
+was said in another thread the same day; and only lowering the budget, which keeps the re-send
+on every message.
+
+### The run's user message is saved as returned
+
+When a run completes, the app saves every message from the run's user message on, taken from
+`all_messages()`: the existing row at the user message's sequence is updated and the rest are
+inserted, in one transaction. The update only adds the library's parts; the user's text and
+timestamp are unchanged. Attachment bytes are removed first, as today.
+
+Alternative: pass the prompt as `user_prompt` so that it is part of `new_messages()`. That would
+give up saving the prompt before the run, which failed-run recovery relies on.
+
+### Context start is derived, history start is stored
+
+Both are positions in a thread's messages:
+
+```text
+seq  message
+ 1   user        }
+ ..              }  no longer sent to the model
+40   assistant   }
+41   user        <-- history start (stored on the thread)
+42   assistant        sent without its reasoning
+ ..
+57   user        <-- context start (holds the latest snapshot)
+58   assistant        sent in full, reasoning included
+ ..
+63   user        current message
+```
+
+**History start** is the first message that is sent to the model. Earlier messages stay saved
+and visible but are not sent. It is stored (see Data model) because it cannot be worked out
+afterwards: it depends on when the thread crossed the budget, and it must stay put until the
+budget fills again.
+
+**Context start** is the user message that holds the latest context snapshot. Turns from there
+on were produced against the system prompt the model still receives, so their reasoning is
+still valid. It is not stored: the library records the snapshot in that message, and a stored
+copy could disagree with the messages, for example after a failed run.
+
+The app finds it when loading the thread for a run. The saved payloads are validated into the
+library's message objects, as today, and the app looks for the last request that has a part of
+the library's public type `InstructionBaselinePart`. The app does not read the snapshot's
+content.
+
+The app uses the context start in four ways:
+
+- It removes reasoning parts from every turn before it.
+- It passes only that snapshot part to the library and leaves out older ones, so the library
+  continues from it and appends changes.
+- It takes the context's time, the start time (`runs.created_at`) of the completed run that
+  saved that message, for the forgotten-memory test and for finding entries closed or ended
+  since. The start is used, not the completion, so that a forget made during that run still
+  counts as later than the context.
+- It checks the turns from the context start on for attachments.
+
+On a restart the app passes no snapshot part at all. The library then takes a new snapshot at
+the current message, and once the run's messages are saved, that message is the context start.
+The app writes nothing extra. In the picture, the context start would move from 57 to 63, and
+reasoning in 58 to 62 would no longer be sent. A window cut moves both positions.
+
+A thread saved before this change has no snapshot, so all its earlier reasoning is removed and
+its first run takes one. No data migration is needed.
+
+If the app ever fails to find a snapshot that exists, the thread restarts on every message. That
+wastes cache and reasoning but sends a correct request.
+
+Besides the history start, the app stores a fingerprint of what the context was taken with (see
+Context fingerprint).
+
+### Context restart conditions
+
+Each is decided from saved data when the run starts:
+
+| Condition | Test |
+| --- | --- |
+| Window cut | This run moves the history start |
+| Forgotten memory | Any entry's `forgotten_at` is later than the context's time |
+| Attachments | A message at or after the context start, other than the current one, has attachments |
+| Instructions or tools changed | The current fingerprint differs from the thread's stored one |
+| No saved context | The included history holds no snapshot part |
+
+The forgotten-memory test restarts every thread whose context is older than the forget, whether
+or not it held the entry. Checking for the entry would mean reading the app's data back out of
+library parts; idle threads have a cold cache anyway, so the simple test costs little.
+
+A failed run saves nothing, so a retry evaluates the same conditions and restarts again.
+
+### Context fingerprint
+
+The library notices changed fixed instructions only during the run, and does not treat a changed
+tool list as a change at all. Without help from the app, a model that verifies reasoning would
+reject every request of an affected thread once, and the library would retry each one, until
+some other condition restarted the thread. The retry leaves no trace in the returned messages.
+
+So the app computes a fingerprint when a run starts: the SHA-256 of the fixed instruction text
+and of every tool definition (name, description and parameter schema, ordered by name). The
+tools are the app's own and those the tool server lists; the toolset's `list_tools()` returns
+them and caches the result until the server announces a change. If the tool server cannot be
+reached, the run fails as it does today.
+
+The fingerprint is saved on the thread together with the run's messages whenever the run took a
+new snapshot. A run whose fingerprint differs from the stored one restarts the context.
+
+The library's retry remains as a safety net for a tool list that changes in the middle of a run.
+
+Alternative: accept the retries and store nothing. Rejected because the app's own tools change
+with most features, so every upgrade would slow all older threads on such models.
+
+### History window
+
+Cost is measured as today (compact JSON of the turns plus their referenced entries), ignoring
+the saved `instructions` text and snapshot parts, which are not sent as messages.
+
+At the start of a run, if the turns from the history start cost more than the budget, the start
+moves to the earliest turn boundary from which they cost at most half the budget. The new value
+is written with the run's messages when the run completes. If no earlier turn fits half the
+budget, the history is empty.
+
+### Referenced entries and withdrawals
+
+`referenced-memories` holds what today's history pool holds: current revisions of entries that
+replayed turns mention in tool calls, tool results, revisions or receipts, except those whose
+current revision the transcript already shows (see Observations split by recording day). It also
+holds constraints and goals that were recorded before the context's time and whose current revision,
+made after it, ended or closed them. Such an entry was in the thread's `constraints-and-goals`
+block, because every open goal and applicable constraint is. The block counts toward the history
+budget, as the history pool does today. `withdrawn-memories` keeps today's rule: forgotten entries
+referenced by replayed turns or by retry receipts.
+
+### History start marker
+
+Thread detail includes `history_start_sequence` when it is set. The thread view renders the
+marker before the message with that sequence.
+
+## Data model
+
+```mermaid
+erDiagram
+    threads ||--o{ messages : has
+    threads ||--o{ runs : has
+    threads {
+        text id PK
+        integer history_start_sequence "new, nullable"
+        text context_fingerprint "new, nullable"
+    }
+    messages {
+        text thread_id PK
+        integer sequence PK
+        text payload "pydantic-ai message JSON"
+    }
+```
+
+One additive migration, appended to the registry:
+
+- `threads.history_start_sequence INTEGER`, nullable. `NULL` means the history starts at the
+  first message. Otherwise it is the sequence of the user message of the first included turn.
+- `CONSTRAINT ck_threads_history_start_sequence CHECK (history_start_sequence IS NULL OR
+  history_start_sequence >= 1)`.
+- No foreign key to `messages`: a composite key cannot be added by `ADD COLUMN`, and messages are
+  only deleted together with their thread.
+- `threads.context_fingerprint TEXT`, nullable. `NULL` until the thread's first run under this
+  change completes. Otherwise 64 lowercase hexadecimal characters.
+- `CONSTRAINT ck_threads_context_fingerprint CHECK (context_fingerprint IS NULL OR
+  length(context_fingerprint) = 64)`.
+
+The snapshot and change parts live inside `messages.payload`. Their model is pydantic-ai's, so
+they stay in the message JSON.
+
+## Risks / Trade-offs
+
+- [Forgotten text stays in saved message payloads] → It is no longer sent after the restart.
+  Stated in the shared-memory delta; scrubbing is out of scope.
+- [Rollback after the upgrade] → Messages saved by 2.83 contain part kinds that 2.55 cannot
+  read. Rolling back the app means restoring the pre-upgrade backup.
+- [28 minor versions of pydantic-ai and new major provider SDKs] → Upgrade first, on its own,
+  with the full test suites green before any behaviour change.
+- [The app depends on where the library records its snapshot] → It uses the public
+  `InstructionBaselinePart` type, never the snapshot's content. The version is pinned exactly,
+  and the tests in task group 2 fail on an upgrade that moves, renames or reinterprets the part.
+  A missed snapshot degrades to a restart per message, not to a failed request.
+- [A restart costs one uncached request and that thread's earlier reasoning] → Restarts are rare:
+  one per roughly 100,000 characters of conversation, per forget, and per attachment turn.
+- [The plan pointer and memory blocks are fixed for a run] → After the assistant edits the plan
+  or memory, the same run sees the result in the tool's reply, and the blocks update on the next
+  message.
+- [Every upgrade that touches instructions or tools restarts all threads once] → One uncached
+  request per thread on its next message; threads idle that long have a cold cache anyway.
+- [The fingerprint adds a tool listing before each run] → Served from the toolset's cache after
+  the first call.
+- [Unverified by the spike] → How changes render for the OpenAI models, attachments in the new
+  save path, and the real provider's behaviour. Each has a task; the live check needs approval.
+
+## Migration Plan
+
+1. Deploy with the additive migration; the pre-upgrade backup is taken as usual.
+2. Existing threads restart their context on their next message. Nothing is rewritten.
+3. Rollback is a restore of the pre-upgrade backup, which loses messages sent after the upgrade.
+
+## Open Questions
+
+- Whether to request a one-hour cache lifetime for threads that are resumed after a pause. It
+  changes cost only and can be decided from usage after release.
