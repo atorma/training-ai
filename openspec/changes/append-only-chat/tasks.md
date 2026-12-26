@@ -138,6 +138,24 @@
   request without reasoning and item IDs is accepted, and that the same request with only the item
   IDs put back is rejected
 
+## 9. Code review fixes
+
+- [x] 9.1 Reference constraints and goals that applied at the start of any completed run since the
+  context was taken and no longer apply; verify with API tests in `tests/test_memory_agent.py` for a
+  goal received in an update and closed elsewhere, that it stays referenced on the message after
+  that, and for a constraint whose end date passes without a new revision, recorded elsewhere or in
+  the thread
+- [x] 9.2 Keep a user message's saved timestamp when its run completes; verify with an API test in
+  `tests/test_conversation_api.py` that a retried message keeps the time it was sent
+- [x] 9.3 Explain the library's `context_diff` element in the fixed instructions; verify with an API
+  test in `tests/test_plan_context.py` that a changed plan pointer arrives as a diff without the
+  unchanged lines and that the instructions explain the element by its name
+- [x] 9.4 Neutralize the library's tags in the text of every context block; verify with an API test
+  in `tests/test_plan_context.py` that a session title and a goal that hold a forged block leave one
+  `constraints-and-goals` block, and that the goal has the same JSON value
+- [x] 9.5 Update this change's design and deltas, `docs/application-components.md`,
+  `docs/data-model.md` and `docs/shared-training-memory.md`; verify `make lint` and `make test` pass
+
 ## Workflow follow-up
 
 - The user tests the feature branch before any spec sync or archive.

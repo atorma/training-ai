@@ -308,7 +308,8 @@ class ConversationStore:
         """Add what the library recorded on the run's user message to its saved row, whatever it is.
 
         The user's own parts stay as saved: memory evidence refers to them by position, and the
-        sent ones can hold attachment bytes."""
+        sent ones can hold attachment bytes. So does the timestamp: the sent one is when the run
+        that completed sent the message, which for a retry is later than when the user did."""
         key = (run["thread_id"], run["user_sequence"])
         row = db.execute(
             "SELECT payload FROM messages WHERE thread_id = ? AND sequence = ?", key
@@ -316,7 +317,10 @@ class ConversationStore:
         saved = json.loads(row["payload"])
         [sent] = json.loads(ModelMessagesTypeAdapter.dump_json([prompt_as_sent]))
         recorded = [p for p in sent["parts"] if p["part_kind"] != UserPromptPart.part_kind]
-        payload = sent | {"parts": [*saved["parts"], *recorded]}
+        payload = sent | {
+            "timestamp": saved.get("timestamp"),
+            "parts": [*saved["parts"], *recorded],
+        }
         db.execute(
             "UPDATE messages SET payload = ? WHERE thread_id = ? AND sequence = ?",
             (json.dumps(payload), *key),

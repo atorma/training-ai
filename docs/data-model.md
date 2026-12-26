@@ -56,9 +56,10 @@ One completed run can append several records through tool calls and responses.
 The app saves a user prompt before its run, with `instructions`, `timestamp`, `run_id` and
 `conversation_id` as `null`; part timestamps remain. When the run completes, the same row gets these
 fields and every part PydanticAI recorded on the message (`instruction-baseline` or
-`instruction-delta` for the context, see [context blocks](application-components.md#context-blocks)). The user's own
-parts keep their content, position and timestamp. Prompts of runs that never completed, and those
-saved by earlier versions, keep the `null` fields.
+`instruction-delta` for the context, see [context blocks](application-components.md#context-blocks)).
+`timestamp` stays `null`: PydanticAI's value is when that run sent the message, which after a retry
+is not when the user did. The user's own parts keep their content, position and timestamp. Prompts
+of runs that never completed, and those saved by earlier versions, keep the `null` fields.
 
 Stored `instructions` are a historical copy, including memory context. The next request's
 instructions come from the saved snapshot, not from these copies, and history costing ignores them.

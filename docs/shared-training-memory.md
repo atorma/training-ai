@@ -76,8 +76,10 @@ transfers. If required memory alone does not fit, the turn fails before the mode
 visible message; the prompt is kept and retry works once memory is managed or the allowance
 raised. Observations that do not fit are left out; they stay reachable through the search tool.
 
-A constraint or goal that was ended or closed after the thread's context was taken stays listed among
-the referenced entries, with its status. Otherwise the thread would only see it disappear.
+A constraint or goal that the thread's context has contained and that no longer applies stays listed
+among the referenced entries, with its status, until the context restarts. That covers a goal closed
+elsewhere and a constraint whose end date has passed. Otherwise the thread would only see it
+disappear.
 
 History starts at the thread's first message. When it no longer fits its allowance, the start moves
 forward to a turn from which it fits half of it, and stays there until the allowance is full again.

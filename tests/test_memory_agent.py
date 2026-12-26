@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, date, datetime
 
 import pytest
 from context_helpers import APPENDED, block_values, current_context, memory_context, user_prompts
@@ -10,6 +11,7 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from starlette.testclient import TestClient
 from test_conversation_api import create_thread, wait_for_status
 
+from training_ai import conversation_api
 from training_ai.context_blocks import BLOCK_NAMES
 from training_ai.conversation_api import create_conversation_app
 from training_ai.memory_models import MemoryLimits
@@ -342,6 +344,98 @@ def test_forgetting_during_a_run_restarts_the_context_on_the_next_message(tmp_pa
     *before, (messages, instructions) = requests
     assert len({sent for _, sent in before}) == 1 and "Sore left knee" in before[0][1]
     assert "Sore left knee" not in instructions + appended_context(messages)
+
+
+def ask(client, thread, text):
+    client.post(f"/api/threads/{thread}/messages", json={"text": text})
+    wait_for_status(client, thread)
+
+
+def entries_in(blocks, name):
+    """(ID, status) of a memory block's entries."""
+    return [(e["id"], e["status"]) for e in json.loads(blocks[name])["entries"]]
+
+
+def test_goal_received_in_an_update_and_closed_elsewhere_stays_referenced(tmp_path):
+    from test_memory_api import goal, recorded
+
+    requests = []
+
+    async def respond(messages, info):
+        requests.append((memory_blocks(messages, info), appended_context(messages)))
+        yield "Synthetic answer"
+
+    with TestClient(
+        create_conversation_app(synthetic_agent(respond), tmp_path / "closed.sqlite3")
+    ) as client:
+        thread = create_thread(client)
+        ask(client, thread, "Hello")  # Takes the snapshot, before the goal exists.
+        entry = recorded(client, goal("Finish a half marathon"))
+        ask(client, thread, "What are my goals?")
+        closed = entry["data"] | {"closed_on": "2026-01-02", "outcome": "achieved"}
+        result = client.patch(
+            f"/api/memory/{entry['id']}", json={"expected_revision": 1, "data": closed}
+        )
+        assert result.status_code == 200
+        ask(client, thread, "And now?")
+        ask(client, thread, "And tomorrow?")
+
+    _, (opened, _), (after, update), (later, repeated) = requests
+    assert entries_in(opened, "constraints-and-goals") == [(entry["id"], "active")]
+    assert entries_in(after, "constraints-and-goals") == []
+    assert entries_in(after, "referenced-memories") == [(entry["id"], "achieved")]
+    # It stays listed, so the next message has no memory update.
+    assert later == after
+    assert repeated.count("agent:referenced-memories") == update.count("agent:referenced-memories")
+
+
+@pytest.mark.parametrize("recorded_in_thread", [False, True])
+def test_constraint_whose_end_date_passes_stays_referenced(
+    tmp_path, monkeypatch, recorded_in_thread
+):
+    """No revision is made on that day, and a tool result in the thread shows it as active."""
+    from test_memory_api import constraint, recorded
+
+    current = datetime.now(UTC)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return current.astimezone(tz)
+
+    monkeypatch.setattr(conversation_api, "datetime", FixedDatetime)
+    requests = []
+    prompt = "No running before the year 2999"
+
+    async def respond(messages, info):
+        requests.append(memory_blocks(messages, info))
+        if latest_prompt(messages) == prompt and latest_return(messages) is None:
+            data = {
+                "kind": "constraint",
+                "statement": prompt,
+                "topics": ["running"],
+                "ended_on": "2999-01-01",
+            }
+            yield tool("record_memory", {"data": data, "quote": prompt})
+        else:
+            yield "Synthetic answer"
+
+    with TestClient(
+        create_conversation_app(synthetic_agent(respond), tmp_path / "ended.sqlite3")
+    ) as client:
+        thread = create_thread(client)
+        if recorded_in_thread:
+            ask(client, thread, prompt)
+        else:
+            recorded(client, constraint(prompt, ended_on=date(2999, 1, 1)))
+        ask(client, thread, "What should I do?")
+        [(entry_id, status)] = entries_in(requests[-1], "constraints-and-goals")
+        assert status == "active" and entries_in(requests[-1], "referenced-memories") == []
+        current = datetime(2999, 1, 1, 12, tzinfo=UTC)
+        for text in ("And now?", "And tomorrow?"):
+            ask(client, thread, text)
+            assert entries_in(requests[-1], "constraints-and-goals") == []
+            assert entries_in(requests[-1], "referenced-memories") == [(entry_id, "ended")]
 
 
 def test_tool_validation_rejects_fabricated_source(tmp_path):

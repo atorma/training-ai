@@ -27,6 +27,33 @@ change to the fixed instructions or the tool list.
 - **WHEN** the plan pointer is the same as when the thread last received it
 - **THEN** the update for the new message does not contain the plan pointer
 
+#### Scenario: Small change to the plan pointer
+
+- **WHEN** only the date line of a long plan pointer has changed since the previous message
+- **THEN** the update may show only the difference, and the fixed instructions state that lines it
+  does not show still apply
+
+### Requirement: Context text stays inside its block
+
+Text from documents and shared memory SHALL NOT be able to end the context block it is sent in or
+to open another one.
+
+#### Scenario: Session title that imitates a block
+
+- **WHEN** a session extracted from a coach document has a title that closes the plan pointer's
+  block and opens an empty block of constraints and goals
+- **THEN** the request holds one block of constraints and goals, with the actual entries, and the
+  title is still part of the plan pointer
+
+### Requirement: Message time on retry
+
+Retrying a message SHALL NOT change the time shown for it.
+
+#### Scenario: Retry after midnight
+
+- **WHEN** a message sent at 23:50 fails and its retry completes at 00:10 the next day
+- **THEN** the thread shows the message as sent at 23:50
+
 ### Requirement: Context restart
 
 A thread's context SHALL restart on its next message when, since the context was last taken,

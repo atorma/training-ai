@@ -132,7 +132,7 @@ whose values are computed once when a run starts:
 | `constraints-and-goals` | Applicable constraints and open goals, always complete | Rarely |
 | `earlier-observations` | Recent observations whose current revision was recorded before today | About daily |
 | `todays-observations` | Observations recorded today, except this thread's own that a replayed tool result shows | When another thread or a failed attempt records one |
-| `referenced-memories` | Current revisions of other entries the replayed turns mention, and of constraints and goals ended or closed since the context was taken, with the same exception | Rarely |
+| `referenced-memories` | Current revisions of other entries the replayed turns mention, with the same exception, and of constraints and goals that applied at a completed run since the context was taken and no longer do | Rarely |
 | `withdrawn-memories` | Notices for forgotten entries the replayed turns or retry receipts mention | Rarely |
 | `current-plan` | The plan pointer | About daily, or after a plan edit |
 | `current-turn` | Date and time, the message's source date and timezone, and on a retry the receipts of the failed attempt with their entries | Every run |
@@ -140,6 +140,9 @@ whose values are computed once when a run starts:
 - An entry is in at most one block.
 - Memory blocks are compact JSON on one line and never empty text. A line break inside one would let
   the library send its changes as diffs.
+- A `<` that starts a `pyai:` or `system` tag is written as `\u003c` in every block, because the
+  library frames the text without escaping it and titles come from extracted documents. The JSON
+  value of a memory block stays the same.
 - A block's name is its identity. Renaming one makes the library take a new snapshot.
 - The fixed text is given to the agent as literal text. The library places the text of plain
   instruction functions after the blocks and the cache points.
@@ -151,8 +154,8 @@ which keeps the provider's cache and earlier reasoning valid.
 This relies on what is saved and replayed:
 
 - When a run completes, all parts the library recorded on its user message are added to the saved
-  message: a snapshot of all blocks, or the blocks that changed, and any other record. The user's own parts stay as they
-  were. A failed run adds nothing.
+  message: a snapshot of all blocks, or the blocks that changed, and any other record. The user's
+  own parts and the message's timestamp stay as they were. A failed run adds nothing.
 - The message with the latest snapshot in the replayed history is the *context start*. Everything
   from there on is replayed as saved, including reasoning.
 - Turns before the context start are replayed without snapshots and reasoning, and without the
@@ -165,7 +168,8 @@ The library behaviour below was checked offline against the pinned version, and
   `<pyai:context id="agent:<block name>">…</pyai:context>`. The model sees the block name.
 - A changed value follows the user message it came with. Unchanged blocks are not sent again.
 - The change is the full new value, or a unified diff against the previous value in a
-  `<pyai:context_diff>` element when the diff is shorter. The library offers no setting for this.
+  `<pyai:context_diff>` element when the diff is shorter. The library offers no setting for this and
+  does not explain the diff, so the fixed text does. Only `current-plan` has arrived as a diff.
 - The snapshot and the changes are saved as parts of the user message that starts the run.
 
 | Model | How a change is sent |

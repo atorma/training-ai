@@ -60,24 +60,25 @@ def context_time(
     return None if forgotten else taken
 
 
-def closed_since(db: sqlite3.Connection, taken: str, zone: ZoneInfo) -> set[str]:
-    """Constraints and goals that applied when the context was taken and were ended or closed later.
+def applied_since(
+    db: sqlite3.Connection, thread_id: str, taken: str, zone: ZoneInfo
+) -> set[tuple[str, int]]:
+    """(entry ID, revision) of every constraint and goal that applied when one of the thread's
+    completed runs started, from the run that took the context on.
 
-    They have left the block that lists what applies, which alone would not say why."""
-    day = datetime.fromisoformat(taken).astimezone(zone).date()
+    Those that no longer apply have left the block that lists what does, which alone would not say
+    why. Looking at every such run, not only the latest, keeps them listed until a restart."""
     return {
-        row["entry_id"]
+        (row["entry_id"], row["revision"])
         for row in db.execute(
-            "SELECT then_.entry_id, then_.kind, then_.ended_on, then_.closed_on "
-            "FROM current_memory AS now_ JOIN memory_revisions AS then_ "
-            "ON then_.entry_id = now_.entry_id AND then_.revision = ("
-            "SELECT MAX(revision) FROM memory_revisions "
-            "WHERE entry_id = now_.entry_id AND changed_at <= :taken) "
-            "WHERE now_.changed_at > :taken "
-            "AND (now_.ended_on IS NOT NULL OR now_.closed_on IS NOT NULL)",
-            {"taken": taken},
+            "SELECT runs.created_at, then_.* FROM runs JOIN memory_revisions AS then_ "
+            "ON then_.revision = (SELECT MAX(revision) FROM memory_revisions "
+            "WHERE entry_id = then_.entry_id AND changed_at <= runs.created_at) "
+            "WHERE runs.thread_id = ? AND runs.status = 'completed' AND runs.created_at >= ? "
+            "AND then_.kind IN ('constraint', 'goal')",
+            (thread_id, taken),
         )
-        if is_required(row, day)
+        if is_required(row, datetime.fromisoformat(row["created_at"]).astimezone(zone).date())
     }
 
 

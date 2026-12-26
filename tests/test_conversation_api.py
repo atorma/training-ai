@@ -340,6 +340,26 @@ def test_completed_run_saves_the_context_with_its_user_message(reasoning_chat):
     assert kinds(second[len(first)]) == ["user-prompt", "instruction-delta"]
 
 
+def test_retried_message_keeps_the_time_it_was_sent(reasoning_chat):
+    client, model = reasoning_chat
+    thread_id = create_thread(client)
+
+    def shown_time(message):
+        """As the thread view reads it: the message's own time before its first part's."""
+        payload = message["payload"]
+        return payload["timestamp"] or payload["parts"][0]["timestamp"]
+
+    model.failures = 1
+    [sent] = send(client, thread_id, "How did my long run go?", "failed")
+    client.post(f"/api/threads/{thread_id}/retry")
+    retried = wait_for_status(client, thread_id)["messages"][0]
+    assert shown_time(retried) == shown_time(sent)
+    # The run adds its own fields to the message and replaces nothing that was saved with it.
+    changed = {k for k, v in sent["payload"].items() if retried["payload"][k] != v}
+    assert changed == {"parts", "instructions", "run_id", "conversation_id"}
+    assert all(sent["payload"][k] is None for k in changed - {"parts"})
+
+
 def test_completed_run_saves_everything_the_library_records(tmp_path, monkeypatch):
     """Not only context: with a `thinking` setting the library records that too, and reads it back."""
     monkeypatch.setattr(

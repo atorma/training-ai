@@ -48,6 +48,8 @@ before the current day in `TIMEZONE`, and those recorded during it. Each part SH
 Today's observations and referenced entries SHALL omit an entry whose current revision was
 recorded in the same thread when a tool result still sent to the model shows that revision.
 Otherwise they SHALL include it under their usual rules. Required memory SHALL always be complete.
+A constraint that has ended by its date since the thread's context contained it SHALL be included
+even then, because the tool result shows it as active.
 
 #### Scenario: Observation recorded while answering
 
@@ -77,6 +79,12 @@ Otherwise they SHALL include it under their usual rules. Required memory SHALL a
 - **WHEN** the assistant records the goal "finish a trail marathon" while answering
 - **THEN** the thread's next request carries required memory in full, including that goal
 
+#### Scenario: Constraint recorded in the thread ends by its date
+
+- **WHEN** the assistant records "no running", ending on 1 June, while answering in May, and the
+  user sends one message the next day and another on 1 June
+- **THEN** the request on 1 June shows the constraint as ended among the referenced entries
+
 ### Requirement: Entries closed or ended since the context was taken
 
 When a constraint or goal that a thread's context contained has since been ended or closed, the
@@ -93,6 +101,18 @@ thread's referenced entries SHALL include its current revision with its status.
 - **WHEN** a thread received the constraint "no running until the calf heals" and the user ends
   it elsewhere
 - **THEN** the thread's next request shows the constraint with its end date
+
+#### Scenario: Goal received in an update
+
+- **WHEN** the goal "finish a half marathon" is recorded elsewhere after a thread's context was
+  taken, reaches the thread with its next message, and is then closed elsewhere as achieved
+- **THEN** the thread's following requests show that goal as achieved until its context restarts
+
+#### Scenario: End date passes
+
+- **WHEN** a thread received the constraint "no running", which ends on 1 June, and continues on
+  1 June without any change to the entry
+- **THEN** its request shows the constraint as ended with its end date
 
 ### Requirement: Forgetting restarts thread context
 

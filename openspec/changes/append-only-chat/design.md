@@ -140,16 +140,35 @@ tools return, so the model can match IDs and revisions.
 Line breaks between entries, or indented JSON, would turn on diffs without any error, so a test
 guards the format.
 
-The plan pointer is plain text over several lines and may arrive as a diff. It is short, and the
-diff shows the changed lines in full.
+The plan pointer is plain text over several lines and may arrive as a diff. The diff shows the
+changed lines in full but leaves out lines that still apply, such as the active programmes, and the
+library does not explain it. So the fixed instructions name both elements: `pyai:context` replaces
+the block, and `pyai:context_diff` is a unified diff against the block's previous version, where
+lines it does not show are unchanged. A test sends a real pointer diff and checks that the
+instructions explain that element.
+
+`current-turn` also has several lines, but no diff of it was seen. Its first two lines change with
+every message, and a failed attempt saves nothing, so a retry is compared with the last completed
+message and not with the attempt before it.
 
 Alternatives considered:
 
 - One JSON object per line: about a quarter fewer characters on a day with six observations from
   other threads, small against the history budget. The model would have to combine the block with
-  every later diff, and the library's text on replacing blocks does not explain diffs.
+  every later diff, which is acceptable for the short plan pointer but not for every memory.
 - Plain text lines: about 5% smaller than JSON, and a different shape from the memory tools' results.
 - Leaving out empty fields: smaller, but a change to the format this change does not need.
+
+### Text in a block cannot open or close one
+
+The library puts a block's text in its element as written. Plan titles come from extracted
+documents, and memories can quote them, so such text could close its block and open one that
+replaces another. `context_blocks` therefore writes the `<` that starts a `pyai:` or `system` tag,
+opening or closing, as `\u003c` in every block. Any other `<` stays, as in "HR < 140". In a memory
+block that is a JSON escape, so the block holds the same value as the memory tools return.
+
+Alternative: the library's `neutralize_tags`, which writes `&lt;`. In a memory block that would
+change the value, and it leaves a tag name that is followed by a JSON quote or escape.
 
 ### The tag explanation is always sent
 
@@ -162,8 +181,10 @@ requests of the four deployed models are identical with and without it.
 
 When a run completes, the app saves every message from the run's user message on, taken from
 `all_messages()`: the existing row at the user message's sequence is updated and the rest are
-inserted, in one transaction. The update only adds the library's parts; the user's text and
-timestamp are unchanged. Attachment bytes are removed first, as today.
+inserted, in one transaction. The update only adds the library's parts and its fields for the
+request; the user's text and timestamp are unchanged. The library's own timestamp for the request is
+left out: it is the time of the run that completed, which for a retry is later than the message.
+Attachment bytes are removed first, as today.
 
 Alternative: pass the prompt as `user_prompt` so that it is part of `new_messages()`. That would
 give up saving the prompt before the run, which failed-run recovery relies on.
@@ -209,9 +230,9 @@ The app uses the context start in four ways:
 - It passes only that snapshot part to the library and leaves out older ones, so the library
   continues from it and appends changes.
 - It takes the context's time, the start time (`runs.created_at`) of the completed run that
-  saved that message, for the forgotten-memory test and for finding entries closed or ended
-  since. The start is used, not the completion, so that a forget made during that run still
-  counts as later than the context.
+  saved that message, for the forgotten-memory test and as the first of the runs examined for
+  entries that no longer apply. The start is used, not the completion, so that a forget made during
+  that run still counts as later than the context.
 - It checks the turns from the context start on for attachments.
 
 On a restart the app passes no snapshot part at all. The library then takes a new snapshot at
@@ -283,11 +304,20 @@ budget, the history is empty.
 `referenced-memories` holds what today's history pool holds: current revisions of entries that
 replayed turns mention in tool calls, tool results, revisions or receipts, except those whose
 current revision the transcript already shows (see Observations split by recording day). It also
-holds constraints and goals that were recorded before the context's time and whose current revision,
-made after it, ended or closed them. Such an entry was in the thread's `constraints-and-goals`
-block, because every open goal and applicable constraint is. The block counts toward the history
-budget, as the history pool does today. `withdrawn-memories` keeps today's rule: forgotten entries
-referenced by replayed turns or by retry receipts.
+holds constraints and goals that applied when some completed run of the thread started, from the one
+that took the context on, and that do not apply today. Such an entry was in the thread's
+`constraints-and-goals` block, because every open goal and applicable constraint is.
+
+- Every completed run counts, not only the one that took the context, because an entry recorded
+  later reaches the thread as an update. Looking only at the latest one would list the entry for one
+  message and drop it on the next.
+- "Applied" is judged on the revision in force at the run's start and the run's day, and "today" on
+  the current revision. A constraint whose `ended_on` passes is thus found without a new revision.
+  It is listed even when a tool result in the thread shows that revision, because the result shows
+  it as active.
+
+The block counts toward the history budget, as the history pool does today. `withdrawn-memories`
+keeps today's rule: forgotten entries referenced by replayed turns or by retry receipts.
 
 ### History start marker
 

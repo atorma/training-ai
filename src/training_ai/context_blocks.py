@@ -5,6 +5,7 @@ instructions and appends a changed value to the conversation. A block's name is 
 renaming one makes the library take a new snapshot in every thread.
 """
 
+import re
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any, Protocol
@@ -27,12 +28,20 @@ BLOCK_NAMES = (
     "current-turn",
 )
 
+# The start of a tag in which the library frames context or speaks for the application.
+FRAME_TAG = re.compile(r"<(?=\s*/?\s*(?:pyai:|system\b))", re.IGNORECASE)
+
 CONTEXT_INSTRUCTIONS = """
 # Context blocks
 
 Context that can change during the conversation comes in the blocks below, whose ids start with
-"agent:". When a block changes, its new version follows the user message it was prepared for. The
-latest version of a block replaces all earlier ones; a block that is not repeated has not changed.
+"agent:". When a block changes, the change follows the user message it was prepared for, as one of:
+
+- <pyai:context>: the block's complete new version, which replaces all earlier ones.
+- <pyai:context_diff>: a unified diff that turns the block's previous version into the new one.
+  Lines it does not show are unchanged and still apply.
+
+A block that is not repeated has not changed. The blocks are:
 
 - current-turn: the server's date and time, and SOURCE_DATE and SOURCE_TIMEZONE of the current
   user message. When a failed answer is retried, RETRY CONTEXT lists what the failed attempt
@@ -43,7 +52,8 @@ latest version of a block replaces all earlier ones; a block that is not repeate
 - todays-observations: observations recorded today, except those recorded in this conversation
   that its tool results already show.
 - referenced-memories: current revisions of other entries this conversation has used, and of
-  constraints and goals from its context that have since been ended or closed.
+  constraints and goals from its context that no longer apply, for example because they have been
+  ended or closed.
 - withdrawn-memories: notices for forgotten entries this conversation has used.
 
 The memory blocks are JSON data.
@@ -86,9 +96,13 @@ def context_blocks(
     A memory block must stay on one line: the library sends a changed block as a line diff when
     that is shorter, and a diff of a single line never is. It is also never empty, because the
     library announces an empty block as withdrawn.
+
+    The library frames a block without escaping it, so text from a document or a memory could close
+    the block and open another. The JSON escape used for it leaves the value of a memory block
+    unchanged.
     """
     withdrawals = prepared.receipt_targets.withdrawals + prepared.history.withdrawals
-    return {
+    blocks = {
         "constraints-and-goals": compact({"entries": prepared.required.entries}),
         "earlier-observations": compact({"entries": prepared.earlier_observations.entries}),
         "todays-observations": compact({"entries": prepared.todays_observations.entries}),
@@ -97,6 +111,7 @@ def context_blocks(
         "current-plan": pointer,
         "current-turn": current_turn(now, source, prepared),
     }
+    return {name: FRAME_TAG.sub(r"\\u003c", value) for name, value in blocks.items()}
 
 
 class ContextCarrying(Protocol):

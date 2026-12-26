@@ -18,7 +18,7 @@ from pydantic_ai.messages import (
 from training_ai import attachments
 from training_ai.attachments import Attachment
 from training_ai.context_start import (
-    closed_since,
+    applied_since,
     context_time,
     continued_messages,
     has_snapshot,
@@ -319,6 +319,10 @@ def select_thread_context(
     ) -> ThreadContext:
         """The context for these turns, continued from when it was taken or restarted."""
         shown = {revision for turn in replayed for revision in turn.shown}
+        applied = applied_since(snapshot.db, source.thread_id, taken, zone) if taken else set()
+        # A constraint can end by its date without a new revision, so a tool result that shows
+        # the revision as active does not say that it has ended.
+        shown -= applied
         trial = selection.fork()
         trial.supplied.update(e for e, revision in recorded.items() if (e, revision) in shown)
         observations = select_observations(
@@ -330,8 +334,8 @@ def select_thread_context(
         history = HistoryPool(messages=[m for turn in replayed for m in turn.projection])
         # Ordered by ID, so an entry that another turn mentions again leaves the block unchanged.
         refs = {ref for turn in replayed for ref in turn.refs}
-        if taken is not None:
-            refs |= closed_since(snapshot.db, taken, zone)
+        # Those that still apply are supplied as required memory, so this adds only the others.
+        refs |= {entry_id for entry_id, _ in applied}
         for entry_id in sorted(refs):
             trial.add(history, entry_id)
         messages = [m for turn in replayed for m in turn.models]
