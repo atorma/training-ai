@@ -57,18 +57,18 @@
 
 ## 4. Save the run's user message and derive the context start
 
-- [ ] 4.1 Save all messages from the run's user message on when a run completes: update the
+- [x] 4.1 Save all messages from the run's user message on when a run completes: update the
   existing row and insert the rest in one transaction, with attachment bytes removed; verify
   with an API test in `tests/test_conversation_api.py` that the saved user message keeps its
   text and timestamp and holds a snapshot part, and with one in `tests/test_attachment_api.py`
   that no attachment bytes are saved
-- [ ] 4.2 When loading a thread for a run, pass only the latest snapshot part and remove
+- [x] 4.2 When loading a thread for a run, pass only the latest snapshot part and remove
   reasoning parts from turns before it; verify with an API test over three messages with a tool
   call that each request extends the previous one (same instructions, earlier messages
   unchanged, changed blocks after the latest user message, unchanged blocks absent)
-- [ ] 4.3 Verify with an API test that a thread saved without snapshot parts continues: earlier
+- [x] 4.3 Verify with an API test that a thread saved without snapshot parts continues: earlier
   turns are replayed without reasoning and the request carries the context in full
-- [ ] 4.4 Verify with an API test that a failed run leaves the user message unchanged and that
+- [x] 4.4 Verify with an API test that a failed run leaves the user message unchanged and that
   its retry sends the same request shape
 
 ## 5. History window
@@ -95,7 +95,8 @@
 - [ ] 6.2 Restart when an entry was forgotten after the context's time; verify with API tests in
   `tests/test_memory_api.py` or `tests/test_memory_agent.py` for a forget in another thread, a
   forget during a run (no restart until the next message), and a forgotten entry that a replayed
-  tool result references (withdrawal notice present)
+  tool result references (withdrawal notice present); remove the expected-failure mark
+  from the `forget` case of `test_inflight_context_stays_prepared_and_next_turn_is_fresh`
 - [ ] 6.3 Restart on the message after a turn with attachments; verify with an API test in
   `tests/test_attachment_api.py` that the request carries the placeholder, the context in full
   and no earlier reasoning

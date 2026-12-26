@@ -51,19 +51,22 @@ erDiagram
 A stored message is a PydanticAI record, not necessarily one visible chat bubble.
 One completed run can append several records through tool calls and responses.
 
-Request-level fields are uneven. The app saves user prompts before their run, so their
-`instructions`, `timestamp`, `run_id` and `conversation_id` are `null`; part timestamps remain.
-Requests that PydanticAI creates during a run, such as tool results, are saved with all four set.
-Their `instructions` are a historical copy of that turn's instructions, including its memory
-context, not a per-turn record. Every model request receives freshly generated instructions;
-history costing ignores stored copies.
+The app saves a user prompt before its run, with `instructions`, `timestamp`, `run_id` and
+`conversation_id` as `null`; part timestamps remain. When the run completes, the same row gets these
+fields and the context parts PydanticAI recorded on the message (`instruction-baseline` or
+`instruction-delta`, see [context blocks](application-components.md#context-blocks)). The user's own
+parts keep their content, position and timestamp. Prompts of runs that never completed, and those
+saved by earlier versions, keep the `null` fields.
+
+Stored `instructions` are a historical copy, including memory context. The next request's
+instructions come from the saved snapshot, not from these copies, and history costing ignores them.
 
 ## Run lifecycle
 
 ```mermaid
 stateDiagram-v2
     [*] --> running: Prompt and run committed together
-    running --> completed: Save all new agent messages
+    running --> completed: Save all new agent messages and the context sent
     running --> failed: Generation error
     running --> interrupted: Shutdown or startup recovery
     completed --> [*]

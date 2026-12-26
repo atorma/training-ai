@@ -5,6 +5,7 @@ import hashlib
 import json
 
 import pytest
+from context_helpers import APPENDED, user_prompts
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
     BinaryContent,
@@ -18,6 +19,7 @@ from starlette.testclient import TestClient
 from test_conversation_api import create_thread, stream_response, wait_for_status
 
 from training_ai.conversation_api import create_conversation_app
+from training_ai.training_agent import build_conversation_agent
 
 PDF = b"%PDF-1.7\n" + b"fictional week plan " * 100
 PNG = b"\x89PNG\r\n\x1a\n" + b"fictional screenshot" * 10
@@ -309,3 +311,41 @@ def test_attachment_only_turn_sends_no_empty_text(client, model):
     for request in model.requests:
         assert "" not in prompt_texts(request)
     assert [b.data for b in binaries(model.requests[0])] == [PDF]
+
+
+def test_saved_context_keeps_attachment_bytes_out_and_follows_the_placeholder(tmp_path):
+    """The chat agent's context parts are saved on the message that carried the files."""
+    from test_memory_api import goal, recorded
+
+    model = RecordingModel()
+    agent = build_conversation_agent(model.agent().model)
+    with TestClient(create_conversation_app(agent, tmp_path / "chat.sqlite3")) as client:
+        thread_id = create_thread(client)
+        for text, data in (("What is planned?", PDF), ("", PNG)):
+            # Each message has changed context, so the second one saves an update.
+            recorded(client, goal(f"Fictional goal for {len(data)} bytes"))
+            name, kind = ("week.pdf", "application/pdf") if data is PDF else ("w.png", "image/png")
+            sent = upload(client, data, name, kind).json()
+            client.post(
+                f"/api/threads/{thread_id}/messages",
+                json={"text": text, "attachment_ids": [sent["id"]]},
+            )
+            messages = wait_for_status(client, thread_id)["messages"]
+            assert [b.data for b in binaries(model.requests[-1])] == [data]
+            [prompt] = [m["payload"] for m in messages if m.get("attachments", [{}])[0] == sent]
+            # Exactly the user's own text, then what the library recorded: no labels, no bytes.
+            assert prompt["parts"][0]["content"] == text
+            recorded_kinds = {p["part_kind"] for p in prompt["parts"][1:]}
+            assert recorded_kinds == {
+                "instruction-baseline" if data is PDF else "instruction-delta"
+            }
+            for raw in (PDF, PNG):
+                assert base64.b64encode(raw).decode()[:40] not in json.dumps(messages)
+        client.post(f"/api/threads/{thread_id}/messages", json={"text": "Thanks"})
+        wait_for_status(client, thread_id)
+    prompts = user_prompts(model.requests[-1])
+    assert [p.split(" ")[0] for p in prompts] == ["What", "[Attachment", "[Attachment", "Thanks"]
+    # The update keeps its place after the message, where it was when the files were sent.
+    second_turn = [str(p.content) for p in model.requests[-1][2].parts]
+    assert second_turn[0] == prompts[2] and len(second_turn) > 1
+    assert all(text.startswith(APPENDED) for text in second_turn[1:])

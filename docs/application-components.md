@@ -144,10 +144,21 @@ whose values are computed once when a run starts:
 - The fixed text is given to the agent as literal text. The library places the text of plain
   instruction functions after the blocks and the cache points.
 
-Blocks are registered with `on_change="append"`: pydantic-ai can append a changed block to the
-conversation instead of rewriting the instructions. That needs the library's snapshot in the
-history. The chat does not save it yet, so each message still starts from a new snapshot with every
-block in the instructions; only the requests within one run extend each other.
+Blocks are registered with `on_change="append"`: pydantic-ai appends a changed block to the
+conversation instead of rewriting the instructions. Each request then extends the previous one,
+which keeps the provider's cache and earlier reasoning valid.
+
+This relies on what is saved and replayed:
+
+- When a run completes, the parts the library recorded on its user message are added to the saved
+  message: a snapshot of all blocks, or the blocks that changed. The user's own parts stay as they
+  were. A failed run adds nothing.
+- The message with the latest snapshot in the replayed history is the *context start*. Everything
+  from there on is replayed as saved, including reasoning.
+- Turns before the context start are replayed without snapshots and reasoning, and without the
+  provider's item IDs: OpenAI rejects an item whose reasoning item is missing.
+- A history without a snapshot, such as a thread saved before this existed, starts a new one at the
+  current message.
 
 The library behaviour below was checked offline against the pinned version, and
 [test_append_context.py](../tests/test_append_context.py) fails if an upgrade changes it.
@@ -188,7 +199,8 @@ text-only chat keeps working.
 
 How attachments reach the model:
 
-- Stored user messages keep only their text. Attachment membership lives in SQLite.
+- Stored user messages keep only their text and context parts. Attachment membership lives in
+  SQLite.
 - The current turn, on send and on retry, gets one extra prompt part with a label and the bytes
   of each attachment: images as image content, PDFs as document content. Empty text is omitted.
 - Earlier turns replayed as history get a placeholder part instead, for example

@@ -2,18 +2,23 @@ import asyncio
 import json
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from context_helpers import block_values, user_prompts
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, is_retry
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.function import DeltaThinkingPart, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from starlette.testclient import TestClient
 
+from training_ai import conversation_api
+from training_ai.context_blocks import BLOCK_NAMES
 from training_ai.conversation_api import create_conversation_app
 from training_ai.conversation_store import ConversationStore
 from training_ai.model_catalog import ModelCatalog
+from training_ai.training_agent import build_conversation_agent
 
 
 def wait_for_status(client, thread_id, expected="completed"):
@@ -202,10 +207,10 @@ def test_thread_saved_by_an_older_pydantic_ai_continues(tmp_path):
     requests = []
 
     async def respond(messages, info):
-        requests.append(messages)
+        requests.append((messages, info.instructions))
         return ModelResponse(parts=[TextPart("Rest tomorrow.")])
 
-    agent = Agent(FunctionModel(stream_function=stream_response(respond)))
+    agent = build_conversation_agent(FunctionModel(stream_function=stream_response(respond)))
     with TestClient(create_conversation_app(agent, path)) as client:
         endpoint = f"/api/threads/{thread_id}"
         assert [m["payload"] for m in client.get(endpoint).json()["messages"]] == saved
@@ -214,19 +219,148 @@ def test_thread_saved_by_an_older_pydantic_ai_continues(tmp_path):
     assert last_reply(detail) == "Rest tomorrow."
     assert [m["payload"] for m in detail["messages"][: len(saved)]] == saved
 
-    parts = [part for message in requests[0] for part in message.parts]
-    prompts = [p.content for p in parts if p.part_kind == "user-prompt"]
-    assert prompts == [prompt, "And tomorrow?"]
-    assert [p.signature for p in parts if p.part_kind == "thinking"] == [
-        "fictional-signature-1",
-        "fictional-signature-2",
-    ]
+    [(messages, instructions)] = requests
+    parts = [part for message in messages for part in message.parts]
+    assert user_prompts(messages) == [prompt, "And tomorrow?"]
+    # No snapshot was saved, so the context is sent in full and the reasoning, which belongs to
+    # another start of the request, is left out.
+    assert set(block_values([], instructions)) == set(BLOCK_NAMES)
+    assert any(p["part_kind"] == "thinking" for m in saved for p in m["parts"])
+    assert not any(p.part_kind == "thinking" for p in parts)
     calls = [p.tool_call_id for p in parts if p.part_kind == "tool-call"]
     results = [p for p in parts if p.part_kind == "tool-return"]
     assert calls == [p.tool_call_id for p in results]
     # One call failed validation and one was rejected by the tool; the third succeeded.
     assert [is_retry(p) for p in results] == [True, True, False]
     assert "valid date" in str(results[0].content) and "try the next one" in results[1].content
+
+
+class ReasoningModel:
+    """Answers with signed reasoning, looks up memory for the first message, records requests."""
+
+    def __init__(self):
+        self.requests = []  # (instructions, [(part kind, content), ...]) per model request
+        self.failures = 0
+
+    async def respond(self, messages, info):
+        parts = [
+            (p.part_kind, p.args if p.part_kind == "tool-call" else p.content)
+            for m in messages
+            for p in m.parts
+        ]
+        self.requests.append((info.instructions, parts))
+        n = len(self.requests)
+        yield {0: DeltaThinkingPart(content=f"Reasoning {n}", signature=f"signature-{n}")}
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("Synthetic provider failure")
+        if n == 1:
+            yield {1: DeltaToolCall(name="search_memory", json_args="{}", tool_call_id="call-1")}
+        else:
+            yield f"Answer {n}"
+
+
+@pytest.fixture
+def reasoning_chat(tmp_path, monkeypatch):
+    """The real chat agent on a reasoning model, with a clock that moves an hour per message."""
+
+    class HourlyDatetime(datetime):
+        current = datetime(2026, 5, 4, 8, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=UTC):
+            cls.current += timedelta(hours=1)
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(conversation_api, "datetime", HourlyDatetime)
+    model = ReasoningModel()
+    agent = build_conversation_agent(FunctionModel(stream_function=model.respond))
+    with TestClient(create_conversation_app(agent, tmp_path / "chat.sqlite3")) as client:
+        yield client, model
+
+
+def send(client, thread_id, text, expected="completed"):
+    client.post(f"/api/threads/{thread_id}/messages", json={"text": text})
+    return wait_for_status(client, thread_id, expected)["messages"]
+
+
+def kinds(message):
+    return [p["part_kind"] for p in message["payload"]["parts"]]
+
+
+def test_completed_run_saves_the_context_with_its_user_message(reasoning_chat):
+    client, model = reasoning_chat
+    thread_id = create_thread(client)
+    model.failures = 1
+    [before] = send(client, thread_id, "How did my long run go?", "failed")
+    client.post(f"/api/threads/{thread_id}/retry")
+    first = wait_for_status(client, thread_id)["messages"]
+    # The prompt and its timestamp stay as saved before the run; the snapshot is added after them.
+    assert first[0]["sequence"] == before["sequence"] == 1
+    assert first[0]["payload"]["parts"][0] == before["payload"]["parts"][0]
+    assert kinds(before) == ["user-prompt"]
+    assert kinds(first[0]) == ["user-prompt", "instruction-baseline"]
+    assert [m["sequence"] for m in first] == list(range(1, len(first) + 1))
+
+    second = send(client, thread_id, "And what about tomorrow?")
+    assert second[: len(first)] == first
+    assert kinds(second[len(first)]) == ["user-prompt", "instruction-delta"]
+
+
+def test_each_request_extends_the_previous_one(reasoning_chat):
+    from test_memory_api import goal, recorded
+
+    client, model = reasoning_chat
+    thread_id = create_thread(client)
+    send(client, thread_id, "How did my long run go?")
+    recorded(client, goal("Finish a trail marathon"))
+    send(client, thread_id, "And what about tomorrow?")
+    send(client, thread_id, "Thanks")
+
+    instructions, requests = zip(*model.requests, strict=True)
+    assert len(requests) == 4 and len(set(instructions)) == 1
+    for earlier, later in zip(requests, requests[1:], strict=False):
+        assert later[: len(earlier)] == earlier
+    added = [later[len(earlier) :] for earlier, later in zip(requests, requests[1:], strict=False)]
+    # Within a run only the call and its result are added; reasoning is replayed from then on.
+    assert [kind for kind, _ in added[0]] == ["thinking", "tool-call", "tool-return"]
+    # Later messages add the last answer, the new message and only the blocks that changed.
+    for parts, answer, prompt, changed in [
+        (
+            added[1],
+            "Answer 2",
+            "And what about tomorrow?",
+            {"current-turn", "constraints-and-goals"},
+        ),
+        (added[2], "Answer 3", "Thanks", {"current-turn"}),
+    ]:
+        assert [kind for kind, _ in parts[:3]] == ["thinking", "text", "user-prompt"]
+        assert [content for _, content in parts[1:3]] == [answer, prompt]
+        updates = "".join(content for _, content in parts[3:])
+        assert {name for name in BLOCK_NAMES if f'id="agent:{name}"' in updates} == changed
+    assert "Finish a trail marathon" in added[1][-1][1] + added[1][-2][1]
+
+
+def test_failed_run_saves_nothing_and_its_retry_sends_the_same_request(reasoning_chat):
+    client, model = reasoning_chat
+    thread_id = create_thread(client)
+    saved = send(client, thread_id, "How did my long run go?")
+    model.failures = 1
+    failed = send(client, thread_id, "And what about tomorrow?", "failed")
+    assert failed[: len(saved)] == saved
+    [prompt] = failed[len(saved) :]
+    assert kinds(prompt) == ["user-prompt"]
+    client.post(f"/api/threads/{thread_id}/retry")
+    retried = wait_for_status(client, thread_id)["messages"]
+    assert retried[: len(saved)] == saved
+    assert retried[len(saved)]["payload"]["parts"][0] == prompt["payload"]["parts"][0]
+
+    (first_instructions, first), (retry_instructions, retry) = model.requests[-2:]
+    assert first_instructions == retry_instructions
+    # Only the clock in the update differs, because the retry is an hour later.
+    assert [kind for kind, _ in first] == [kind for kind, _ in retry]
+    assert first[:-1] == retry[:-1]
+    assert "T10:00:00" in first[-1][1] and "T11:00:00" in retry[-1][1]
 
 
 def test_invalid_requests_do_not_mutate_history(tmp_path):

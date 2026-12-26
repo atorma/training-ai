@@ -7,22 +7,25 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from context_helpers import combined, observations
+from context_helpers import combined, observations, user_prompts
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
+    InstructionBaselinePart,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
     TextPart,
+    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.test import TestModel
 from starlette.testclient import TestClient
 from test_memory_api import constraint, goal, observation, record, recorded, source
 
 from training_ai.conversation_api import create_conversation_app
-from training_ai.conversation_context import HistoryPool, prepare_turn
+from training_ai.conversation_context import HistoryPool, from_context_start, prepare_turn
 from training_ai.memory_context import compact
 from training_ai.memory_models import (
     MemoryContextLimit,
@@ -645,3 +648,40 @@ def test_current_turn_reports_its_attachments_for_content_loading(memory_client)
     prepared = prepare_turn(store, support, TODAY)
     assert prepared.attachments == [upload]
     assert [p.content for p in prepared.messages[-1].parts] == [""]
+
+
+def test_only_the_latest_snapshot_is_continued_and_reasoning_before_it_is_left_out():
+    def turn(n, *context):
+        ids = {"provider_name": "openai"}
+        return [
+            ModelRequest(parts=[UserPromptPart(f"Question {n}"), *context]),
+            ModelResponse(
+                parts=[
+                    ThinkingPart(f"Reasoning {n}", id=f"rs_{n}", signature="signed", **ids),
+                    ToolCallPart("get_memory", {"entry_id": "x"}, f"call-{n}", id=f"fc_{n}", **ids),
+                ]
+            ),
+            ModelRequest(parts=[ToolReturnPart("get_memory", "Result", f"call-{n}")]),
+            ModelResponse(parts=[TextPart(f"Answer {n}", id=f"msg_{n}", **ids)]),
+        ]
+
+    def snapshot():
+        return InstructionBaselinePart(instructions=[])
+
+    messages = [*turn(1, snapshot()), *turn(2, snapshot()), *turn(3)]
+    original = ModelMessagesTypeAdapter.dump_json(messages)
+    loaded = from_context_start(messages)
+    assert ModelMessagesTypeAdapter.dump_json(messages) == original
+    assert loaded[4:] == messages[4:]
+    # OpenAI rejects a call or text that names its stored item without the reasoning before it.
+    assert [[(p.part_kind, getattr(p, "id", None)) for p in m.parts] for m in loaded[:4]] == [
+        [("user-prompt", None)],
+        [("tool-call", None)],
+        [("tool-return", None)],
+        [("text", None)],
+    ]
+    assert loaded[1].parts[0].tool_call_id == loaded[2].parts[0].tool_call_id == "call-1"
+
+    without = from_context_start([*turn(1), *turn(2)])
+    assert not any(isinstance(p, ThinkingPart) for m in without for p in m.parts)
+    assert user_prompts(without) == ["Question 1", "Question 2"]

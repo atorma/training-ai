@@ -5,6 +5,7 @@ import re
 from datetime import date
 
 import pytest
+from context_helpers import APPENDED
 from fictional_pdf import build_pdf, plan_pdf
 from plan_fixtures import block_content, gym_content
 from pydantic_ai.messages import ModelResponse, ToolCallPart, is_retry
@@ -30,7 +31,7 @@ def latest_prompt(messages):
     )
     texts = []
     for part in request.parts:
-        if part.part_kind == "user-prompt":
+        if part.part_kind == "user-prompt" and not str(part.content).startswith(APPENDED):
             content = part.content
             texts.append(
                 content

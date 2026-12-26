@@ -3,13 +3,21 @@
 import json
 import sqlite3
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
+from pydantic_ai.messages import (
+    InstructionBaselinePart,
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    TextPart,
+    ThinkingPart,
+    ToolCallPart,
+)
 
 from training_ai import attachments
 from training_ai.attachments import Attachment
@@ -214,6 +222,37 @@ def turn_refs(db: sqlite3.Connection, thread_id: str, turn: Turn) -> set[str]:
     return refs
 
 
+def _has_snapshot(message: ModelMessage) -> bool:
+    return any(isinstance(part, InstructionBaselinePart) for part in message.parts)
+
+
+def from_context_start(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """The earlier messages as a run continues them.
+
+    The latest context snapshot marks the context start: the messages from there on were produced
+    with the context the library still sends, so they stay as they are. Earlier ones lose their
+    snapshots, so the library continues from the latest, and their reasoning, which a provider may
+    reject after the start of the request has changed."""
+    start = max((i for i, m in enumerate(messages) if _has_snapshot(m)), default=len(messages))
+    return [_before_context_start(m) for m in messages[:start]] + messages[start:]
+
+
+def _before_context_start(message: ModelMessage) -> ModelMessage:
+    if isinstance(message, ModelRequest):
+        parts = [p for p in message.parts if not isinstance(p, InstructionBaselinePart)]
+        return replace(message, parts=parts)
+    # OpenAI rejects an output item that names its stored ID without the reasoning item before it.
+    # Without the ID the same text or call is sent as plain input. Tool call IDs are separate.
+    return replace(
+        message,
+        parts=[
+            replace(p, id=None) if isinstance(p, TextPart | ToolCallPart) else p
+            for p in message.parts
+            if not isinstance(p, ThinkingPart)
+        ],
+    )
+
+
 def _history_projection(models: list[ModelMessage]) -> list[Payload]:
     """JSON projection used for costing; historical instructions are replaced, not replayed."""
     projection = ModelMessagesTypeAdapter.dump_python(models, mode="json")
@@ -311,7 +350,7 @@ def prepare_turn(
         todays, history, selected = select_thread_context(selection, source, turns, limits)
         plan_receipts = receipts_in(snapshot.db, source.thread_id, source.sequence)
     return PreparedTurn(
-        messages=selected + ModelMessagesTypeAdapter.validate_python([current]),
+        messages=from_context_start(selected) + ModelMessagesTypeAdapter.validate_python([current]),
         required=required,
         receipts=receipts,
         receipt_targets=targets,

@@ -6,7 +6,7 @@ import os
 from datetime import date
 from pathlib import Path
 
-from context_helpers import memory_context
+from context_helpers import memory_context, user_prompts
 from pydantic_ai import models
 from pydantic_ai.messages import BinaryContent, is_retry
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
@@ -33,9 +33,7 @@ def prompt_text(content):
 
 async def respond(messages, info):
     await asyncio.sleep(0.2)
-    prompts = [
-        prompt_text(p.content) for m in messages for p in m.parts if p.part_kind == "user-prompt"
-    ]
+    prompts = [prompt_text(content) for content in user_prompts(messages)]
     examples = {
         "Remember synthetic ankle soreness": {
             "kind": "observation",

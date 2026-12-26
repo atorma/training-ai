@@ -202,7 +202,9 @@ content.
 
 The app uses the context start in four ways:
 
-- It removes reasoning parts from every turn before it.
+- It removes reasoning parts from every turn before it, and clears the provider's item IDs on the
+  remaining parts of those turns. OpenAI rejects a message or tool call that names its stored item
+  when the reasoning item it belongs to is missing.
 - It passes only that snapshot part to the library and leaves out older ones, so the library
   continues from it and appends changes.
 - It takes the context's time, the start time (`runs.created_at`) of the completed run that

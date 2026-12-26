@@ -36,7 +36,7 @@ sequenceDiagram
         API-->>UI: SSE event
     end
     Agent-->>Task: Completed result
-    Task->>DB: Commit new messages and completed status
+    Task->>DB: Commit new messages, context sent and completed status
     API-->>UI: Stream ends and thread-change notification
     UI->>API: GET selected thread
     API-->>UI: Saved reply and completed run

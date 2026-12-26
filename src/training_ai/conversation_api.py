@@ -146,8 +146,11 @@ def create_conversation_app(
             ) as stream:
                 async for event in stream:
                     if isinstance(event, AgentRunResultEvent):
+                        # The library records context snapshots and changes on the user message,
+                        # the last one of the history it was given.
+                        prompt_as_sent = event.result.all_messages()[len(messages) - 1]
                         new = attachments.without_content(event.result.new_messages())
-                        store.finish_run(run["id"], "completed", new)
+                        store.finish_run(run["id"], "completed", new, prompt_as_sent)
                     yield event
         except MemoryContextLimit as exc:
             context_errors[run["thread_id"]] = (run["id"], str(exc))

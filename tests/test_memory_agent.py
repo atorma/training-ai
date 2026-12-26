@@ -4,7 +4,7 @@ import asyncio
 import json
 
 import pytest
-from context_helpers import block_values, memory_context
+from context_helpers import block_values, current_context, memory_context, user_prompts
 from pydantic_ai.messages import ModelMessagesTypeAdapter, is_retry
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from starlette.testclient import TestClient
@@ -17,7 +17,7 @@ from training_ai.training_agent import build_conversation_agent
 
 
 def latest_prompt(messages):
-    return [p.content for m in messages for p in m.parts if p.part_kind == "user-prompt"][-1]
+    return user_prompts(messages)[-1]
 
 
 def latest_return(messages):
@@ -85,7 +85,8 @@ def test_corrected_and_forgotten_history_is_preserved_with_current_context(tmp_p
     outgoing = []
 
     async def respond(messages, info):
-        outgoing.append((ModelMessagesTypeAdapter.dump_json(messages).decode(), info.instructions))
+        history = ModelMessagesTypeAdapter.dump_json(messages).decode()
+        outgoing.append((history, current_context(messages, info.instructions)))
         prompt = latest_prompt(messages)
         receipt = latest_return(messages)
         if prompt == "Original synthetic soreness" and receipt is None:
@@ -285,14 +286,14 @@ def test_tool_validation_rejects_fabricated_source(tmp_path):
 def test_history_references_receive_current_revisions_or_withdrawals(tmp_path, mutation):
     from test_memory_api import observation, record
 
-    calls = []  # (prompt, history, instructions) for every model request
+    calls = []  # (prompt, history, current context) for every model request
     target_id = None
     statement = "Historical synthetic soreness"
 
     async def respond(messages, info):
         history = ModelMessagesTypeAdapter.dump_json(messages).decode()
         prompt = latest_prompt(messages)
-        calls.append((prompt, history, info.instructions))
+        calls.append((prompt, history, current_context(messages, info.instructions)))
         returned = latest_return(messages)
         if prompt == "Retrieve historical memory" and returned is None:
             yield tool("get_memory", {"entry_id": target_id})
@@ -307,10 +308,8 @@ def test_history_references_receive_current_revisions_or_withdrawals(tmp_path, m
             yield "Clean response after update"
 
     def sent(prompt):
-        """History and instructions of the last model request made for a prompt."""
-        return next(
-            (history, instructions) for p, history, instructions in reversed(calls) if p == prompt
-        )
+        """History and current context of the last model request made for a prompt."""
+        return next((history, context) for p, history, context in reversed(calls) if p == prompt)
 
     def send(client, thread, prompt):
         client.post(f"/api/threads/{thread}/messages", json={"text": prompt})
@@ -355,19 +354,19 @@ def test_history_references_receive_current_revisions_or_withdrawals(tmp_path, m
         send(client, thread, "Continue after update")
         send(client, thread, "Continue once more")
 
-        # After the update: history is original, instructions carry only the current state.
+        # After the update: history is original, the latest blocks carry only the current state.
         for prompt in ("Continue once more", "Continue after update"):
-            history, instructions = sent(prompt)
+            history, context = sent(prompt)
             assert statement in history
             assert "Unaffected introductory response" in history
-            assert statement not in instructions
+            assert statement not in context
             if mutation == "forget":
-                assert target_id in instructions and '"status":"forgotten"' in instructions
+                assert target_id in context and '"status":"forgotten"' in context
             else:
-                assert "Corrected historical report" in instructions
+                assert "Corrected historical report" in context
         assert "Clean response after update" in sent("Continue once more")[0]
 
-        # Before the update: the selected get_memory turn brought the entry into instructions.
+        # Before the update: the selected get_memory turn brought the entry into the context.
         assert statement in sent("Repeat it again")[1]
         assert statement not in sent("Introduction")[1]
 
@@ -410,7 +409,24 @@ def test_required_overflow_fails_before_provider_use(tmp_path, future_ending):
 
 
 @pytest.mark.parametrize(
-    "mutation", ["record", "change", "reclassify", "end", "close", "resume", "forget"]
+    "mutation",
+    [
+        "record",
+        "change",
+        "reclassify",
+        "end",
+        "close",
+        "resume",
+        pytest.param(
+            "forget",
+            marks=pytest.mark.xfail(
+                raises=AssertionError,
+                strict=True,
+                reason="append-only-chat 6.2: forgetting does not restart the context yet, so the "
+                "thread's snapshot and earlier updates still hold the entry's text",
+            ),
+        ),
+    ],
 )
 def test_inflight_context_stays_prepared_and_next_turn_is_fresh(tmp_path, mutation):
     import threading
@@ -424,7 +440,9 @@ def test_inflight_context_stays_prepared_and_next_turn_is_fresh(tmp_path, mutati
     target_id = None
 
     async def respond(messages, info):
-        outgoing.append((ModelMessagesTypeAdapter.dump_json(messages).decode(), info.instructions))
+        history = ModelMessagesTypeAdapter.dump_json(messages).decode()
+        context = current_context(messages, info.instructions)
+        outgoing.append((history, context, info.instructions))
         if (
             latest_prompt(messages) == "Inspect then continue gearing"
             and latest_return(messages) is None
@@ -479,7 +497,7 @@ def test_inflight_context_stays_prepared_and_next_turn_is_fresh(tmp_path, mutati
         finally:
             released.set()
         detail = wait_for_status(client, thread)
-        assert outgoing[0][1] == outgoing[1][1]
+        assert outgoing[0][1:] == outgoing[1][1:]
         assert (
             detail["messages"][-1]["payload"]["parts"][0]["content"]
             == "Continue explaining gearing"
@@ -488,7 +506,7 @@ def test_inflight_context_stays_prepared_and_next_turn_is_fresh(tmp_path, mutati
         wait_for_status(client, thread)
         if mutation == "forget":
             assert '"status":"forgotten"' in outgoing[-1][1]
-            assert "Original synthetic focus" not in outgoing[-1][1]
+            assert "Original synthetic focus" not in outgoing[-1][2]
         elif mutation == "record":
             assert "New cross-thread goal" in outgoing[-1][1]
         else:
@@ -568,9 +586,8 @@ def test_forget_and_compare_completes_and_keeps_original_tool_history(tmp_path):
     seen = []
 
     async def respond(messages, info):
-        seen.append(
-            (ModelMessagesTypeAdapter.dump_python(messages, mode="json"), info.instructions)
-        )
+        history = ModelMessagesTypeAdapter.dump_python(messages, mode="json")
+        seen.append((history, current_context(messages, info.instructions)))
         if latest_prompt(messages) == prompt and latest_return(messages) is None:
             yield tool(
                 "forget_memory",

@@ -153,7 +153,9 @@ def placeholder(attachment: Attachment) -> str:
 
 
 def with_placeholders(payload: dict[str, Any], attachments: list[Attachment]) -> dict[str, Any]:
-    """A stored user message plus one extra prompt part naming its attachments, no bytes."""
+    """A stored user message with one extra prompt part naming its attachments, no bytes.
+
+    It takes the place the content had: after the user's text, before any context parts."""
     if not attachments:
         return payload
     timestamp = next(
@@ -163,11 +165,11 @@ def with_placeholders(payload: dict[str, Any], attachments: list[Attachment]) ->
     if timestamp is not None:
         part = replace(part, timestamp=datetime.fromisoformat(timestamp))
     extra = ModelMessagesTypeAdapter.dump_python([ModelRequest(parts=[part])], mode="json")
+    prompts = [p for p in payload["parts"] if p["part_kind"] == "user-prompt"]
+    others = [p for p in payload["parts"] if p["part_kind"] != "user-prompt"]
     # An attachment-only message has empty text, which is not sent to the model.
-    kept = [
-        p for p in payload["parts"] if not (p["part_kind"] == "user-prompt" and p["content"] == "")
-    ]
-    return {**payload, "parts": [*kept, *extra[0]["parts"]]}
+    kept = [p for p in prompts if p["content"] != ""]
+    return {**payload, "parts": [*kept, *extra[0]["parts"], *others]}
 
 
 def with_content(

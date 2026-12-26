@@ -93,15 +93,14 @@ def test_chat_clock_refreshes_in_saved_conversations(
             wait_for_status(client, thread_id)
 
     assert len(requests) == 2
-    for (_, instructions), expected in zip(
-        requests, [expected_first, expected_second], strict=True
-    ):
+    assert requests[0][1] == requests[1][1] and "Custom coaching instructions." in requests[0][1]
+    for request, expected in zip(requests, [expected_first, expected_second], strict=True):
         timestamp, weekday, yesterday, tomorrow = expected
-        assert "Custom coaching instructions." in instructions
-        assert f"Current server date and time: {timestamp}." in instructions
-        assert f"User timezone: {zone}." in instructions
-        assert f"Today is {timestamp[:10]} ({weekday})" in instructions
-        assert f"yesterday is {yesterday}; tomorrow is {tomorrow}." in instructions
+        turn = block_values(*request)["current-turn"]
+        assert f"Current server date and time: {timestamp}." in turn
+        assert f"User timezone: {zone}." in turn
+        assert f"Today is {timestamp[:10]} ({weekday})" in turn
+        assert f"yesterday is {yesterday}; tomorrow is {tomorrow}." in turn
     assert len(requests[1][0]) > len(requests[0][0])
 
 
