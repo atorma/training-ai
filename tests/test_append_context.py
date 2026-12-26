@@ -24,6 +24,8 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
+from training_ai.training_agent import CHAT_MODEL_SETTINGS
+
 GOALS = "\n".join(f"- Fictional goal {n}: finish race number {n}" for n in range(1, 13))
 CORRECTED_GOALS = GOALS.replace("goal 5: finish", "goal 5: win")
 STATE_PARTS = (InstructionBaselinePart, InstructionDeltaPart)
@@ -35,12 +37,12 @@ def context(clock, goals=GOALS):
 
 
 def append_agent(model, **settings):
-    """Fixed instructions plus two named append blocks whose values come from the run's deps."""
+    """The chat's model settings, fixed instructions and two append blocks set by the run's deps."""
     agent = Agent(
         model,
         deps_type=dict,
         instructions="Fixed rules.",
-        model_settings={"cache": True, **settings},
+        model_settings=CHAT_MODEL_SETTINGS | settings,
     )
 
     @agent.instructions(name="current-turn", on_change="append")
@@ -111,6 +113,17 @@ def test_changed_block_is_appended_and_the_instructions_keep_its_first_value():
     third, later = thread.send("Three", context("09:00"))
     assert third == first
     assert later == [*texts, "Answer 2", "Three"]
+
+
+def test_changed_one_line_block_is_appended_in_full():
+    """Why the chat's memory blocks stay on one line: the model never has to apply a diff."""
+    goals = [{"id": n, "statement": f"Fictional goal {n}"} for n in range(12)]
+    thread = Thread()
+    thread.send("One", context("08:00", json.dumps({"entries": goals})))
+    goals[5]["statement"] = "Corrected fictional goal"
+    corrected = json.dumps({"entries": goals})
+    _, texts = thread.send("Two", context("08:00", corrected))
+    assert corrected in texts[-1] and "context_diff" not in texts[-1]
 
 
 def test_latest_of_two_snapshots_is_continued():
@@ -212,9 +225,7 @@ def flat(content):
     ],
 )
 def test_changed_blocks_are_mapped_after_the_user_message(model_id, change_role, change_frame):
-    # The application's settings; only the model without that role needs the announcement up front.
-    settings = {"framing_announcement": "always"} if change_role == "user" else {}
-    requests = mapped_requests(model_id, **settings)
+    requests = mapped_requests(model_id)
     prefixes, conversations = zip(*requests, strict=True)
 
     # The first values stay in the prefix, each in an element named after its block.
@@ -241,7 +252,8 @@ def test_changed_blocks_are_mapped_after_the_user_message(model_id, change_role,
 
 
 def test_default_announcement_rewrites_the_prefix_at_the_first_change():
-    """Why models without a mid-conversation system role need `framing_announcement="always"`."""
-    prefixes = [prefix for prefix, _ in mapped_requests("openai:gpt-6.1-sol")]
+    """Why the chat's model settings have `framing_announcement="always"`."""
+    requests = mapped_requests("openai:gpt-6.1-sol", framing_announcement="when_needed")
+    prefixes = [prefix for prefix, _ in requests]
     assert prefixes[1][1:] == prefixes[0] and "<system verified>" in prefixes[1][0]
     assert prefixes[2] == prefixes[1]

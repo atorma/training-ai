@@ -6,16 +6,16 @@ import os
 from datetime import date
 from pathlib import Path
 
-from pydantic_ai import Agent, models
+from context_helpers import memory_context
+from pydantic_ai import models
 from pydantic_ai.messages import BinaryContent, is_retry
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from starlette.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
 from training_ai.conversation_api import create_conversation_app
-from training_ai.memory_tools import add_conversation_memory
 from training_ai.model_catalog import ModelCatalog
-from training_ai.plan_tools import add_plan_tools
+from training_ai.training_agent import build_conversation_agent
 
 models.ALLOW_MODEL_REQUESTS = False
 failed_prompts = set()
@@ -71,7 +71,7 @@ async def respond(messages, info):
         }
         return
     if prompts[-1] == "Use shared memory today":
-        context = json.loads(info.instructions.split("CONTEXT (JSON data): ")[1])
+        context = memory_context(messages, info.instructions)
         yield "Shared context: " + " | ".join(e["statement"] for e in context["entries"])
         return
     if prompts[-1] == "Remember something I did not say":
@@ -134,9 +134,7 @@ async def respond_as_second_model(messages, info):
         yield chunk
 
 
-agent = Agent(FunctionModel(stream_function=respond))
-add_plan_tools(agent)
-add_conversation_memory(agent)  # Last, so the memory context JSON ends the instructions.
+agent = build_conversation_agent(FunctionModel(stream_function=respond))
 chat_models = ModelCatalog(
     "test:gpt-6.1-sol",
     {

@@ -46,8 +46,8 @@ before the current day in `TIMEZONE`, and those recorded during it. Each part SH
 ### Requirement: Entries recorded in the thread are not repeated
 
 Today's observations and referenced entries SHALL omit an entry whose current revision was
-recorded from a message of the same thread that is still sent to the model. Required memory
-SHALL always be complete.
+recorded in the same thread when a tool result still sent to the model shows that revision.
+Otherwise they SHALL include it under their usual rules. Required memory SHALL always be complete.
 
 #### Scenario: Observation recorded while answering
 
@@ -59,6 +59,18 @@ SHALL always be complete.
 
 - **WHEN** that observation is later corrected in another thread
 - **THEN** the first thread's next request carries the corrected revision
+
+#### Scenario: Observation recorded by a failed attempt
+
+- **WHEN** an attempt records "tired legs after the long run" and then fails, the retry answers
+  without another memory tool call, and the user sends another message the same day
+- **THEN** the request's observations of today include that observation
+
+#### Scenario: Earlier observation corrected by a failed attempt
+
+- **WHEN** an attempt corrects an observation the thread recorded earlier that day and then fails,
+  the retry answers without another memory tool call, and the user sends another message
+- **THEN** the request's observations of today include the corrected revision
 
 #### Scenario: Goal recorded in the thread
 

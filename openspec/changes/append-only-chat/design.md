@@ -103,14 +103,19 @@ So observations are split by the day their current revision was recorded, in `TI
 
 - `earlier-observations` holds those recorded before the run's today. Within a day it changes only
   when an older observation is corrected.
-- `todays-observations` holds those recorded today, except those recorded from a message of this
-  thread that is still sent. The thread's transcript already shows them, as the tool call that saved
-  them.
+- `todays-observations` holds those recorded today, except those this thread recorded and whose
+  current revision a tool result that is still sent shows.
 
-`referenced-memories` leaves out entries on the same ground: when an entry's current revision was
-recorded from a message of this thread that is still sent, the transcript already holds the current
-revision. Without this, each observation the thread records would enter `referenced-memories`
-through the history lookup and re-send that block.
+`referenced-memories` leaves out entries by the same rule. Without it, each observation the thread
+records would enter `referenced-memories` through the history lookup and re-send that block.
+
+The rule looks for the entry's ID and revision in the tool results, not only for the message that
+recorded it. A failed attempt's memory writes are kept but its tool calls are not saved, so when the
+retry answers without calling the tool again, the transcript does not show the entry. The ID alone
+is not enough either: the transcript may show an earlier revision.
+
+An entry recorded elsewhere stays in its block even when a tool result shows it. Leaving it out
+would change the block, and so re-send it, each time the assistant looks one up.
 
 `constraints-and-goals` is always complete, including goals and constraints the thread recorded
 itself. It is small and changes rarely.

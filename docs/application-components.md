@@ -57,9 +57,10 @@ flowchart TD
 | Live events | Replay active runs, notify connected browsers, send heartbeat comments | [conversation_events.py](../src/training_ai/conversation_events.py) |
 | Training agent | Model instructions and tools from the external MCP server | [training_agent.py](../src/training_ai/training_agent.py) |
 | Shared memory | Validated observations/goals/constraints, versioned commands, source links and receipts | [memory_models.py](../src/training_ai/memory_models.py), [memory_store.py](../src/training_ai/memory_store.py) |
-| Memory agent integration | Read tools and instructions for any agent; write tools, turn instructions and deps for the conversation agent | [memory_tools.py](../src/training_ai/memory_tools.py) |
+| Memory agent integration | Read tools and instructions for any agent; write tools and instructions for the conversation agent | [memory_tools.py](../src/training_ai/memory_tools.py) |
 | Memory context | Thread-independent selection from one snapshot: required memory and recent observations under their budgets | [memory_context.py](../src/training_ai/memory_context.py) |
 | Conversation context | Once-per-turn preparation: memory context plus retry receipts and bounded history with current revisions or withdrawal notices | [conversation_context.py](../src/training_ai/conversation_context.py) |
+| Context blocks | The chat's changing context (clock, plan pointer, memory) as named instruction blocks, and the fixed text that explains them | [context_blocks.py](../src/training_ai/context_blocks.py) |
 | Memory management | HTTP inspection/edit/forget commands and responsive browser view | [memory_api.py](../src/training_ai/memory_api.py), [memory.tsx](../src/frontend/memory.tsx) |
 | Frontend | Thread selection, SSE subscriptions, external-store runtime and thread-list adapter, run failure/retry and memory notices | [main.tsx](../src/frontend/main.tsx) |
 | UI components | shadcn/ui (Base UI, `base-nova`) and assistant-ui elements copied into the repo and edited locally: Thread (Enter adds a new line), thread list sidebar, tool group/fallback, Markdown text, error and connection state, thinking indicator; the Memory dialog uses shadcn Dialog, Field, NativeSelect, Item, Alert and Collapsible | [components/](../src/frontend/components/), [components.json](../components.json) |
@@ -81,10 +82,10 @@ asks for it; there is no job table.
 | Step | What happens |
 | --- | --- |
 | Extraction | `extract_plan(attachment_ids, kind, start, end, athlete_context)` accepts only this thread's attachments, rejects documents over 40 pages and a block range overlapping another block before any model call, runs the PDF pass (page-tagged text and red-hued spans as key-session evidence), then a separate sub-agent with structured output (`PlanContent`). The content is validated, repaired where possible (out-of-range sessions and unknown workout names become open questions) and saved in one transaction. The tool returns a compact summary; the full content never enters chat context. |
-| Pointer | Every chat turn's clock instructions end with a deterministic plan pointer for the same date: covering block, week and label, today's sessions with key flags, the next key session and active programmes, or the neighbouring blocks when no block covers the day. At most 1,500 characters. |
+| Pointer | The `current-plan` context block holds a deterministic plan pointer for the run's date: covering block, week and label, today's sessions with key flags, the next key session and active programmes, or the neighbouring blocks when no block covers the day. At most 1,500 characters. |
 | Read tools | `get_plan(start, end)` (at most 62 days; whole days until an output budget, then `truncated` with `continue_from`), `get_workout(plan_id, name)` and `search_plan(query)` (newest plans first, 10 hits). |
 | Edits | `edit_plan(plan_id, expected_version, operations)` applies row-level operations, validates the whole plan and commits only when the version is unchanged. Update fields that are omitted or null keep their values and `clear` empties optional ones; a violated rule returns `invalid` and changes nothing. Removing a workout clears its links with an open question in each linking plan, and other plans that lose a link get a new version. `reextract_plan` replaces a plan's content from its stored sources, keeping workout ids whose names survive so links from other plans stay valid. |
-| Receipts | Each committed write records a receipt keyed by the source message and a hash of the action and its arguments. A retried run finds the receipt, the tool answers `already_applied`, and the retry's context lists the message's `plan_receipts`. Thread detail exposes them too. |
+| Receipts | Each committed write records a receipt keyed by the source message and a hash of the action and its arguments. A retried run finds the receipt, the tool answers `already_applied`, and the retry's `current-turn` block lists the message's `plan_receipts`. Thread detail exposes them too. |
 | Live updates | Every committed write sends the generic change event, so an open plan page refetches. |
 
 The sub-agent runs on the chat run's model (the thread's selected model) and the plan records
@@ -94,9 +95,9 @@ instructions.
 
 ## Build and serving
 
-The training agent adds fresh server date/time instructions to every model request, including
-continued conversations and retries. `TIMEZONE` selects the user's IANA timezone (default
-`UTC`), independent of the container's timezone.
+The chat reads the server date and time once when a run starts, including continued conversations
+and retries. Every model request of the run and every tool use that reading. `TIMEZONE` selects
+the user's IANA timezone (default `UTC`), independent of the container's timezone.
 The context includes the UTC offset,
 weekday, and explicit dates for today, yesterday, and tomorrow. It is added alongside any
 `BASE_INSTRUCTIONS` override. Invalid timezone configuration fails at startup. Summary requests
@@ -120,11 +121,35 @@ flowchart LR
 - On narrow screens, navigation opens in a modal drawer; thread actions use a compact popover.
 - Uvicorn allows five seconds for graceful shutdown before cancelling open SSE connections.
 
-## Appended instruction blocks
+## Context blocks
 
-pydantic-ai can append a changed instruction block to the conversation instead of rewriting the
-instructions (`on_change="append"`). The chat does not use this yet. The behaviour below was
-checked offline against the pinned version, and
+The chat's instructions have two parts. The fixed text (base, plan, memory and context block
+instructions) is the same for every request. Everything that can change is in named blocks after it,
+whose values are computed once when a run starts:
+
+| Block | Content | Changes |
+| --- | --- | --- |
+| `constraints-and-goals` | Applicable constraints and open goals, always complete | Rarely |
+| `earlier-observations` | Recent observations whose current revision was recorded before today | About daily |
+| `todays-observations` | Observations recorded today, except this thread's own that a replayed tool result shows | When another thread or a failed attempt records one |
+| `referenced-memories` | Current revisions of other entries the replayed turns mention, with the same exception | Rarely |
+| `withdrawn-memories` | Notices for forgotten entries the replayed turns or retry receipts mention | Rarely |
+| `current-plan` | The plan pointer | About daily, or after a plan edit |
+| `current-turn` | Date and time, the message's source date and timezone, and on a retry the receipts of the failed attempt with their entries | Every run |
+
+- An entry is in at most one block.
+- Memory blocks are compact JSON on one line and never empty text. A line break inside one would let
+  the library send its changes as diffs.
+- A block's name is its identity. Renaming one makes the library take a new snapshot.
+- The fixed text is given to the agent as literal text. The library places the text of plain
+  instruction functions after the blocks and the cache points.
+
+Blocks are registered with `on_change="append"`: pydantic-ai can append a changed block to the
+conversation instead of rewriting the instructions. That needs the library's snapshot in the
+history. The chat does not save it yet, so each message still starts from a new snapshot with every
+block in the instructions; only the requests within one run extend each other.
+
+The library behaviour below was checked offline against the pinned version, and
 [test_append_context.py](../tests/test_append_context.py) fails if an upgrade changes it.
 
 - A block's first value stays in the instructions, as
@@ -142,9 +167,9 @@ checked offline against the pinned version, and
 
 `openai:gpt-6.1-sol` has no system role inside the conversation, so the library also explains the
 tag at the start of the instructions. By default it adds that text at the first change, which
-rewrites the start of the request once per thread. With the model setting
-`framing_announcement="always"` it is there from the first request, and every request extends the
-previous one. The other models listed get no such text.
+rewrites the start of the request once per thread. The chat therefore sets
+`framing_announcement="always"`, which puts it in the first request. The other models listed get no
+such text.
 
 ## Chat attachments
 

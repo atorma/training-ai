@@ -2,10 +2,12 @@
 
 import json
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 
@@ -20,7 +22,7 @@ from training_ai.memory_context import (
     select_observations,
     select_required,
 )
-from training_ai.memory_models import MemoryLimits, MemorySource
+from training_ai.memory_models import MemoryEntry, MemoryLimits, MemorySource
 from training_ai.memory_store import MemoryStore
 from training_ai.plan_commands import receipts_in
 from training_ai.plan_models import PlanReceipt
@@ -35,9 +37,6 @@ class HistoryPool(Pool):
 
     messages: list[Payload] = field(default_factory=list)
 
-    def copy(self) -> "HistoryPool":
-        return HistoryPool(self.entries.copy(), self.withdrawals.copy(), self.messages.copy())
-
     def payload(self) -> dict[str, list]:
         return {
             "messages": self.messages,
@@ -46,21 +45,27 @@ class HistoryPool(Pool):
         }
 
 
-def required_payload(required: Pool, receipts: list[Payload]) -> dict[str, list]:
+def required_payload(required: Pool, receipts: list[Payload], targets: Pool) -> dict[str, list]:
     """The projection counted against the required budget."""
     return {
-        "entries": required.entries,
+        "entries": required.entries + targets.entries,
         "receipts": receipts,
-        "withdrawals": required.withdrawals,
+        "withdrawals": targets.withdrawals,
     }
 
 
 @dataclass(frozen=True)
 class PreparedTurn:
+    """Everything one run needs. An entry is in at most one of the pools."""
+
     messages: list[ModelMessage]
     required: Pool
+    # Memory operations a failed attempt at this message committed, and the entries they concern
+    # unless those are required anyway.
     receipts: list[Payload]
-    observations: Pool
+    receipt_targets: Pool
+    earlier_observations: Pool
+    todays_observations: Pool
     history: HistoryPool
     # The current message's attachments; the caller loads their bytes into the last message.
     attachments: list[Attachment] = field(default_factory=list)
@@ -68,18 +73,7 @@ class PreparedTurn:
     plan_receipts: list[PlanReceipt] = field(default_factory=list)
 
     def required_payload(self) -> dict[str, list]:
-        return required_payload(self.required, self.receipts)
-
-    @property
-    def context(self) -> dict[str, list]:
-        context: dict[str, list] = {
-            "entries": self.required.entries + self.observations.entries + self.history.entries,
-            "receipts": self.receipts,
-            "withdrawals": self.required.withdrawals + self.history.withdrawals,
-        }
-        if self.plan_receipts:
-            context["plan_receipts"] = list(self.plan_receipts)
-        return context
+        return required_payload(self.required, self.receipts, self.receipt_targets)
 
 
 def _memory_id(value: Any) -> bool:
@@ -92,23 +86,20 @@ def _memory_id(value: Any) -> bool:
         return False
 
 
-def _structured_ids(payload: Payload) -> set[str]:
-    """Memory IDs under known keys in any tool exchange, whatever tool produced them."""
-    ids: set[str] = set()
+def _tool_objects(payload: Payload, *part_kinds: str) -> Iterator[Payload]:
+    """Every JSON object, at any depth, in the message's tool parts of the given kinds."""
 
-    def visit(value: Any) -> None:
+    def visit(value: Any) -> Iterator[Payload]:
         if isinstance(value, dict):
-            for key, child in value.items():
-                if key in ("id", "entry_id", "target_entry_id") and _memory_id(child):
-                    ids.add(child)
-                else:
-                    visit(child)
+            yield value
+            for child in value.values():
+                yield from visit(child)
         elif isinstance(value, list):
             for child in value:
-                visit(child)
+                yield from visit(child)
 
     for part in payload["parts"]:
-        if part["part_kind"] not in ("tool-call", "tool-return", "retry-prompt"):
+        if part["part_kind"] not in part_kinds:
             continue
         value = part.get("args") if part["part_kind"] == "tool-call" else part.get("content")
         if isinstance(value, str):
@@ -116,8 +107,27 @@ def _structured_ids(payload: Payload) -> set[str]:
                 value = json.loads(value)
             except ValueError:
                 continue
-        visit(value)
-    return ids
+        yield from visit(value)
+
+
+def _structured_ids(payload: Payload) -> set[str]:
+    """Memory IDs under known keys in any tool exchange, whatever tool produced them."""
+    return {
+        found[key]
+        for found in _tool_objects(payload, "tool-call", "tool-return", "retry-prompt")
+        for key in ("id", "entry_id", "target_entry_id")
+        if _memory_id(found.get(key))
+    }
+
+
+def _shown_revisions(turn: Turn) -> set[tuple[str, int]]:
+    """(entry ID, revision) of every memory entry the turn's tool results contain in full."""
+    return {
+        (found["id"], found["revision"])
+        for _, payload in turn
+        for found in _tool_objects(payload, "tool-return")
+        if _memory_id(found.get("id")) and isinstance(found.get("revision"), int)
+    }
 
 
 def _complete(payloads: list[Payload]) -> bool:
@@ -138,14 +148,15 @@ def _complete(payloads: list[Payload]) -> bool:
     return not pending
 
 
-def add_receipts(selection: Selection, required: Pool, source: MemorySource) -> list[Payload]:
-    """This message's retry receipts; their targets join the required pool."""
+def select_receipts(selection: Selection, source: MemorySource) -> tuple[list[Payload], Pool]:
+    """This message's retry receipts and the entries they concern."""
     receipts: list[Payload] = []
+    targets = Pool()
     snapshot = selection.snapshot
     for receipt in snapshot.store._receipts(snapshot.db, source.thread_id, source.sequence):
         receipts.append({k: v for k, v in receipt.items() if k not in ("entry", "reused")})
-        selection.add(required, receipt["entry_id"])
-    return receipts
+        selection.add(targets, receipt["entry_id"])
+    return receipts, targets
 
 
 def load_turns(
@@ -212,24 +223,67 @@ def _history_projection(models: list[ModelMessage]) -> list[Payload]:
     return projection
 
 
-def select_history(
-    selection: Selection, source: MemorySource, turns: list[Turn], budget: int
-) -> tuple[HistoryPool, list[ModelMessage]]:
-    """Newest-first contiguous fill: stop at the first turn that does not fit with its references."""
-    history = HistoryPool()
+def _recorded_in_thread(db: sqlite3.Connection, thread_id: str) -> dict[str, int]:
+    """Entries whose current revision was recorded in the thread, with that revision."""
+    return {
+        row["entry_id"]: row["revision"]
+        for row in db.execute(
+            "SELECT entry_id, revision FROM current_memory WHERE source_thread_id=?",
+            (thread_id,),
+        )
+    }
+
+
+def select_thread_context(
+    selection: Selection, source: MemorySource, turns: list[Turn], limits: MemoryLimits
+) -> tuple[Pool, HistoryPool, list[ModelMessage]]:
+    """Today's observations, the replayed turns with the entries they reference, and their messages.
+
+    Turns fill newest first and stop at the first one that does not fit with its references. The
+    pools depend on which turns are replayed: an entry recorded in this thread is left out when a
+    tool result in one of them shows its current revision. A failed attempt's tool results are not
+    saved, so what it recorded stays in. An entry recorded elsewhere stays in even when a tool
+    result shows it: dropping it after a lookup would change its block."""
+    snapshot = selection.snapshot
+    zone = ZoneInfo(source.timezone)
+    recorded = _recorded_in_thread(snapshot.db, source.thread_id)
+
+    def pools(
+        shown: set[tuple[str, int]], refs: set[str], messages: list[Payload]
+    ) -> tuple[Pool, HistoryPool]:
+        trial = selection.fork()
+        trial.supplied.update(e for e, revision in recorded.items() if (e, revision) in shown)
+        observations = select_observations(
+            trial,
+            limits.observation_days,
+            limits.observation_budget,
+            lambda entry: not _recorded_before(entry, snapshot.today, zone),
+        )
+        history = HistoryPool(messages=messages)
+        # Ordered by ID, so an entry that another turn mentions again leaves the block unchanged.
+        for entry_id in sorted(refs):
+            trial.add(history, entry_id)
+        return observations, history
+
+    shown: set[tuple[str, int]] = set()
+    refs: set[str] = set()
     selected: list[ModelMessage] = []
+    observations, history = pools(shown, refs, [])
     for turn in reversed(turns):
-        trial, candidate = selection.fork(), history.copy()
-        for entry_id in sorted(turn_refs(selection.snapshot.db, source.thread_id, turn)):
-            trial.add(candidate, entry_id)
+        shown = shown | _shown_revisions(turn)
+        refs = refs | turn_refs(snapshot.db, source.thread_id, turn)
         models = ModelMessagesTypeAdapter.validate_python([p for _, p in turn])
-        candidate.messages = _history_projection(models) + history.messages
-        if len(compact(candidate.payload())) > budget:
+        candidate = pools(shown, refs, _history_projection(models) + history.messages)
+        if len(compact(candidate[1].payload())) > limits.history_budget:
             break
-        selection.commit(trial)
-        history = candidate
+        observations, history = candidate
         selected = models + selected
-    return history, selected
+    return observations, history, selected
+
+
+def _recorded_before(entry: MemoryEntry, today: date, zone: ZoneInfo) -> bool:
+    """Whether the entry's current revision was recorded before today, in the user's timezone."""
+    return datetime.fromisoformat(entry["updated_at"]).astimezone(zone).date() < today
 
 
 def prepare_turn(
@@ -237,22 +291,33 @@ def prepare_turn(
 ) -> PreparedTurn:
     """Read identities, receipts, current revisions and original messages atomically."""
     limits = limits or MemoryLimits()
+    zone = ZoneInfo(source.timezone)
     with open_snapshot(store, today) as snapshot:
         selection = Selection(snapshot)
         required = select_required(selection)
-        receipts = add_receipts(selection, required, source)
+        receipts, targets = select_receipts(selection, source)
         enforce_budget(
-            required_payload(required, receipts),
+            required_payload(required, receipts, targets),
             limits.required_budget,
             "Required memory or retry context",
         )
-        observations = select_observations(
-            selection, limits.observation_days, limits.observation_budget
+        earlier = select_observations(
+            selection,
+            limits.observation_days,
+            limits.observation_budget,
+            lambda entry: _recorded_before(entry, today, zone),
         )
         turns, current, current_files = load_turns(snapshot.db, source)
-        history, selected = select_history(selection, source, turns, limits.history_budget)
+        todays, history, selected = select_thread_context(selection, source, turns, limits)
         plan_receipts = receipts_in(snapshot.db, source.thread_id, source.sequence)
-    messages = selected + ModelMessagesTypeAdapter.validate_python([current])
     return PreparedTurn(
-        messages, required, receipts, observations, history, current_files, plan_receipts
+        messages=selected + ModelMessagesTypeAdapter.validate_python([current]),
+        required=required,
+        receipts=receipts,
+        receipt_targets=targets,
+        earlier_observations=earlier,
+        todays_observations=todays,
+        history=history,
+        attachments=current_files,
+        plan_receipts=plan_receipts,
     )

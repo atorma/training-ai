@@ -19,7 +19,7 @@ from starlette.testclient import TestClient
 from test_conversation_api import create_thread, wait_for_status
 from test_plan_tools import CONFIG
 
-from training_ai import training_agent
+from training_ai import conversation_api, training_agent
 from training_ai.conversation_api import create_conversation_app
 from training_ai.conversation_store import ConversationStore
 from training_ai.plan_commands import PlanCommands
@@ -92,7 +92,7 @@ def test_retry_after_midnight_rebuilds_the_pointer_for_the_new_date(tmp_path, mo
         def now(cls, tz=timezone.utc):
             return current.astimezone(tz)
 
-    monkeypatch.setattr(training_agent, "datetime", FixedDatetime)
+    monkeypatch.setattr(conversation_api, "datetime", FixedDatetime)
     fail = True
     seen = []
 
@@ -108,7 +108,9 @@ def test_retry_after_midnight_rebuilds_the_pointer_for_the_new_date(tmp_path, mo
         type(CONFIG)(**{**CONFIG.__dict__, "timezone": "Europe/Helsinki"})
     )
     with agent.override(model=FunctionModel(stream_function=respond), toolsets=[]):
-        with TestClient(create_conversation_app(agent, tmp_path / "chat.sqlite3")) as client:
+        with TestClient(
+            create_conversation_app(agent, tmp_path / "chat.sqlite3", "Europe/Helsinki")
+        ) as client:
             commands = client.app.state.plan_commands
             seed_content_row(client.app.state.conversation_store)
             save_block(commands)

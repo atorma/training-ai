@@ -1,9 +1,7 @@
-"""Memory instructions and tools: a read-only half for any agent, a writing half for turns."""
+"""Memory instructions and tools: a read-only half for any agent, a writing half for the chat."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Any, Protocol
-from zoneinfo import ZoneInfo
 
 from pydantic import Field
 from pydantic_ai import Agent, ModelRetry, RunContext
@@ -95,17 +93,21 @@ MEMORY_WRITE_INSTRUCTIONS = """
 
 ## Receipts and failures
 - Memory changes commit immediately. Confirm only actual successful receipts.
-- A failed response can leave committed operations: reuse CONTEXT receipts. Unused,
+- A failed response can leave committed operations: reuse the receipts in RETRY CONTEXT. Unused,
   non-overlapping evidence can still be captured.
 - A revision conflict requires rereading and reconsidering intent, not repeating the stale write.
 """
 
 
-class MemoryReading(Protocol):
-    """Deps of any agent that reads memory: the store and the prepared automatic context."""
+class MemoryAccess(Protocol):
+    """Deps of the read tools."""
 
     @property
     def store(self) -> MemoryStore: ...
+
+
+class MemoryReading(MemoryAccess, Protocol):
+    """Deps of an agent without a conversation: the store and the prepared automatic context."""
 
     @property
     def memory_context(self) -> str:
@@ -113,51 +115,16 @@ class MemoryReading(Protocol):
         ...
 
 
-class MemoryWriting(MemoryReading, Protocol):
+class MemoryWriting(MemoryAccess, Protocol):
     """Deps of a conversation turn, which can also record evidence from its source message."""
 
     @property
     def source(self) -> MemorySource: ...
 
 
-@dataclass(frozen=True)
-class ConversationMemoryDeps:
-    """Conversation turn deps, prepared once before the run."""
-
-    store: MemoryStore
-    source: MemorySource
-    memory_context: str
-
-
-def _context_block(memory_context: str) -> str:
-    # Last in its instruction block so the JSON ends the text.
-    return "\nCONTEXT (JSON data): " + memory_context
-
-
-def _source_block(source: MemorySource) -> str:
-    source_date = source.timestamp.astimezone(ZoneInfo(source.timezone))
-    return (
-        "\n## This turn"
-        f"\nSOURCE_DATE: {source_date.isoformat()}"
-        f"\nSOURCE_TIMEZONE: {source.timezone}"
-    )
-
-
 def read_instructions(memory_context: str) -> str:
-    return MEMORY_READ_INSTRUCTIONS + "\n## Memory context" + _context_block(memory_context)
-
-
-def write_instructions(source: MemorySource) -> str:
-    return MEMORY_WRITE_INSTRUCTIONS + _source_block(source)
-
-
-def turn_instructions(deps: MemoryWriting) -> str:
-    """Reading and writing guidance in one block, with the context last."""
-    return (
-        MEMORY_READ_INSTRUCTIONS
-        + write_instructions(deps.source)
-        + _context_block(deps.memory_context)
-    )
+    # The context is last so the JSON ends the text.
+    return MEMORY_READ_INSTRUCTIONS + "\n## Memory context\nCONTEXT (JSON data): " + memory_context
 
 
 def _execute(fn) -> Mapping[str, Any]:
@@ -183,7 +150,7 @@ def _execute(fn) -> Mapping[str, Any]:
 def _add_read_tools(agent: Agent[Any, Any]) -> None:
     @agent.tool
     async def search_memory(
-        ctx: RunContext[MemoryReading],
+        ctx: RunContext[MemoryAccess],
         topic: str = "",
         kind: str = "",
         status: str = "",
@@ -206,7 +173,7 @@ def _add_read_tools(agent: Agent[Any, Any]) -> None:
         )
 
     @agent.tool
-    async def get_memory(ctx: RunContext[MemoryReading], entry_id: str) -> Mapping[str, Any]:
+    async def get_memory(ctx: RunContext[MemoryAccess], entry_id: str) -> Mapping[str, Any]:
         """Read current facts/revision or content-free forgotten/not_found status."""
         return _execute(lambda: ctx.deps.store.get(entry_id))
 
@@ -277,10 +244,6 @@ def add_memory_reading(agent: Agent[Any, Any]) -> None:
 
 
 def add_conversation_memory(agent: Agent[Any, Any]) -> None:
-    """Both halves for the conversation agent, as one instruction block ending in the context."""
+    """The read and write tools; the chat agent holds the instructions as fixed text."""
     _add_read_tools(agent)
     _add_write_tools(agent)
-
-    @agent.instructions
-    async def memory_instructions(ctx: RunContext[MemoryWriting]) -> str:
-        return turn_instructions(ctx.deps)

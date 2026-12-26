@@ -2,16 +2,18 @@
 
 import json
 from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 
 import pytest
+from context_helpers import combined
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 from starlette.testclient import TestClient
 
+from training_ai.context_blocks import current_turn
 from training_ai.conversation_api import create_conversation_app
 from training_ai.conversation_context import prepare_turn
 from training_ai.memory_models import AmbiguousEvidence, MemoryConflict, MemoryData, MemorySource
-from training_ai.memory_tools import write_instructions
 
 
 @pytest.fixture
@@ -112,9 +114,11 @@ def test_constraint_lifecycle_does_not_infer_recovery(client):
     )
     constraint, support = record(client, data)
     record(client, observation("Feeling better today"), "Feeling better today")
-    context = prepare_turn(
-        client.app.state.memory_store, source(client, "New question"), datetime.now(UTC).date()
-    ).context
+    context = combined(
+        prepare_turn(
+            client.app.state.memory_store, source(client, "New question"), datetime.now(UTC).date()
+        )
+    )
     assert (
         next(e for e in context["entries"] if e["id"] == constraint["id"])["status"]
         == "needs_review"
@@ -131,9 +135,13 @@ def test_constraint_lifecycle_does_not_infer_recovery(client):
     )
     assert all(
         e["id"] != constraint["id"]
-        for e in prepare_turn(
-            client.app.state.memory_store, source(client, "New question"), datetime.now(UTC).date()
-        ).context["entries"]
+        for e in combined(
+            prepare_turn(
+                client.app.state.memory_store,
+                source(client, "New question"),
+                datetime.now(UTC).date(),
+            )
+        )["entries"]
     )
     assert client.get("/api/memory?status=ended").json()["total"] == 1
 
@@ -174,9 +182,12 @@ def test_thread_deletion_retains_memory_without_dangling_source_links(client):
 
 def test_relative_source_clock_is_stable_on_retry(client):
     support = source(client, "Yesterday was tiring", "2026-12-31T23:30:00+00:00")
-    instructions = write_instructions(support)
-    assert "SOURCE_DATE: 2027-01-01T01:30:00+02:00" in instructions
-    assert "SOURCE_TIMEZONE: Europe/Helsinki" in instructions
+    now = datetime(2027, 1, 2, 9, tzinfo=ZoneInfo("Europe/Helsinki"))
+    prepared = prepare_turn(client.app.state.memory_store, support, now.date())
+    block = current_turn(now, support, prepared)
+    assert "Today is 2027-01-02 (Saturday)" in block
+    assert "SOURCE_DATE: 2027-01-01T01:30:00+02:00" in block
+    assert "SOURCE_TIMEZONE: Europe/Helsinki" in block
 
 
 def test_future_constraint_ending_remains_context_until_transition(client):
@@ -201,11 +212,11 @@ def test_future_constraint_ending_remains_context_until_transition(client):
     store = client.app.state.memory_store
     support = source(client, "Unrelated question")
     for today in (date(2026, 10, 11), date(2026, 10, 17)):
-        context = prepare_turn(store, support, today).context
+        context = combined(prepare_turn(store, support, today))
         assert [item["id"] for item in context["entries"]] == [entry["id"]]
         assert context["entries"][0]["ended_on"] == "2026-10-18"
-    assert prepare_turn(store, support, date(2026, 10, 18)).context["entries"] == []
-    assert prepare_turn(store, support, date(2026, 10, 19)).context["entries"] == []
+    assert combined(prepare_turn(store, support, date(2026, 10, 18)))["entries"] == []
+    assert combined(prepare_turn(store, support, date(2026, 10, 19)))["entries"] == []
 
 
 def test_replaced_status_requires_atomic_linked_replacement(client):

@@ -51,10 +51,24 @@ Before each answer the server reads one consistent snapshot and prepares three t
 1. **Required memory**: every applicable constraint and open goal, however old, plus this
    message's earlier receipts when it is a retry.
 2. **Recent observations**: reports from the last 30 days by default, and undated ones, newest
-   first, as many as fit.
-3. **History**: the newest complete earlier turns of the thread, as many as fit, each with the
-   current revision of every memory entry it referenced, or a withdrawal notice if that entry
+   first, as many as fit. They come in two groups: those recorded before today and those recorded
+   today, each with its own allowance.
+3. **History**: the newest complete earlier turns of the thread, as many as fit, with the
+   current revision of every memory entry they referenced, or a withdrawal notice if that entry
    has since been forgotten.
+
+These reach the model as separate named blocks, listed in
+[application-components.md](application-components.md#context-blocks). Observations are recorded
+far more often than anything else, so they are split by day: a new one changes only today's group.
+"Today" is the day in `TIMEZONE` on which the entry's current revision was recorded, not the day
+the report is about.
+
+What the thread recorded itself is not repeated among today's observations or the referenced
+entries when a replayed tool result already shows its current revision. It returns when that turn is
+no longer replayed, or when the entry is corrected elsewhere. Constraints and goals are always
+complete. A failed attempt's tool calls are not saved, so a retry gets its receipts together with
+the entries they concern, and later messages list those entries as usual unless the retry's own tool
+results show them.
 
 Each has its own allowance. A long thread must not crowd out a running ban, and required memory
 must not starve recent observations, so the bounds are independent and an unused allowance never
@@ -105,7 +119,7 @@ and a stale edit gets a conflict with a reload action instead of overwriting ano
 | Setting | Default | What it bounds |
 | --- | ---: | --- |
 | `MEMORY_CONTEXT_BUDGET` | `12000` | Required memory and retry receipts; overflow fails the turn or request |
-| `MEMORY_OBSERVATION_BUDGET` | `4000` | Recent observations; what does not fit is left out |
+| `MEMORY_OBSERVATION_BUDGET` | `4000` | Recent observations, for each of the two groups; what does not fit is left out |
 | `CONVERSATION_HISTORY_BUDGET` | `64000` | Earlier turns with their attached revisions and notices |
 | `MEMORY_OBSERVATION_DAYS` | `30` | How recent an observation must be to be offered automatically |
 | `TIMEZONE` | `UTC` | Date interpretation for chat messages and manual edits |

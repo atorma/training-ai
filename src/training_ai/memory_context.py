@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -64,9 +64,6 @@ class Pool:
         else:
             self.entries.append(cast(ModelMemory, resolved))
 
-    def copy(self) -> "Pool":
-        return Pool(self.entries.copy(), self.withdrawals.copy())
-
     def payload(self) -> dict[str, list]:
         return {"entries": self.entries, "withdrawals": self.withdrawals}
 
@@ -88,11 +85,8 @@ class Selection:
         pool.add(resolved)
 
     def fork(self) -> "Selection":
-        """A trial selection whose additions only count once committed."""
+        """A trial selection whose additions do not count here."""
         return Selection(self.snapshot, self.supplied)
-
-    def commit(self, trial: "Selection") -> None:
-        self.supplied = trial.supplied
 
 
 def enforce_budget(payload: Any, budget: int, what: str = "Required memory") -> None:
@@ -143,12 +137,17 @@ def _recent_observations(entries: list[MemoryEntry], today: date, days: int) -> 
     return known + unknown
 
 
-def select_observations(selection: Selection, days: int, budget: int) -> Pool:
+def select_observations(
+    selection: Selection,
+    days: int,
+    budget: int,
+    include: Callable[[MemoryEntry], bool] = lambda entry: True,
+) -> Pool:
     """Greedy fill: an observation that does not fit is skipped and later ones are still tried."""
     pool = Pool()
     snapshot = selection.snapshot
     for entry in _recent_observations(snapshot.entries(), snapshot.today, days):
-        if entry["id"] in selection.supplied:
+        if entry["id"] in selection.supplied or not include(entry):
             continue
         # Cost the cached projection that selection.add will append, not a fresh copy.
         candidate = {"entries": [*pool.entries, snapshot.resolve(entry["id"])]}

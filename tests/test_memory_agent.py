@@ -4,15 +4,16 @@ import asyncio
 import json
 
 import pytest
-from pydantic_ai import Agent
+from context_helpers import block_values, memory_context
 from pydantic_ai.messages import ModelMessagesTypeAdapter, is_retry
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from starlette.testclient import TestClient
 from test_conversation_api import create_thread, wait_for_status
 
+from training_ai.context_blocks import BLOCK_NAMES
 from training_ai.conversation_api import create_conversation_app
 from training_ai.memory_models import MemoryLimits
-from training_ai.memory_tools import add_conversation_memory
+from training_ai.training_agent import build_conversation_agent
 
 
 def latest_prompt(messages):
@@ -25,9 +26,7 @@ def latest_return(messages):
 
 
 def synthetic_agent(stream):
-    agent = Agent(FunctionModel(stream_function=stream))
-    add_conversation_memory(agent)
-    return agent
+    return build_conversation_agent(FunctionModel(stream_function=stream))
 
 
 def tool(name, args):
@@ -130,6 +129,135 @@ def test_corrected_and_forgotten_history_is_preserved_with_current_context(tmp_p
         assert "Original synthetic soreness" in outgoing[-1][0]
         assert "Corrected synthetic report" not in outgoing[-1][1]
         assert client.get("/api/memory").json()["total"] == 0
+
+
+MEMORY_BLOCKS = [name for name in BLOCK_NAMES if name not in ("current-plan", "current-turn")]
+
+
+def memory_blocks(messages, info):
+    blocks = block_values(messages, info.instructions)
+    return {name: blocks[name] for name in MEMORY_BLOCKS}
+
+
+def test_corrected_goal_reaches_another_thread_as_complete_json(tmp_path):
+    from test_append_context import Thread, context
+    from test_memory_api import goal, recorded
+
+    requests = []
+
+    async def respond(messages, info):
+        requests.append(memory_blocks(messages, info))
+        yield "Synthetic answer"
+
+    with TestClient(
+        create_conversation_app(synthetic_agent(respond), tmp_path / "goals.sqlite3")
+    ) as client:
+        goals = [recorded(client, goal(f"Fictional goal {n}")) for n in range(5)]
+        thread = create_thread(client)
+        client.post(f"/api/threads/{thread}/messages", json={"text": "What are my goals?"})
+        wait_for_status(client, thread)
+        client.patch(
+            f"/api/memory/{goals[2]['id']}",
+            json={
+                "expected_revision": 1,
+                "data": goals[2]["data"] | {"statement": "10 km under 48 minutes"},
+            },
+        )
+        client.post(f"/api/threads/{thread}/messages", json={"text": "And now?"})
+        wait_for_status(client, thread)
+
+    before, after = requests
+    assert {name for name in after if after[name] != before[name]} == {"constraints-and-goals"}
+    entries = json.loads(after["constraints-and-goals"])["entries"]
+    assert {e["statement"] for e in entries} == {
+        "10 km under 48 minutes",
+        *(f"Fictional goal {n}" for n in (0, 1, 3, 4)),
+    }
+    assert not any("\n" in value for value in after.values())
+    # The library, given these values in one continued history, appends the new one in full.
+    continued = Thread()
+    continued.send("One", context("08:00", before["constraints-and-goals"]))
+    _, texts = continued.send("Two", context("08:00", after["constraints-and-goals"]))
+    assert after["constraints-and-goals"] in texts[-1]
+
+
+def test_observations_recorded_in_the_thread_leave_its_memory_blocks_unchanged(tmp_path):
+    requests = []
+
+    async def respond(messages, info):
+        requests.append(memory_blocks(messages, info))
+        prompt = latest_prompt(messages)
+        if latest_return(messages) is None:
+            data = {"kind": "observation", "statement": prompt, "topics": ["fitness"]}
+            yield tool("record_memory", {"data": data, "quote": prompt})
+        else:
+            yield "Noted"
+
+    with TestClient(
+        create_conversation_app(synthetic_agent(respond), tmp_path / "own.sqlite3")
+    ) as client:
+        thread = create_thread(client)
+        for text in ("Slept badly", "Tired legs after the long run", "Easy swim felt good"):
+            client.post(f"/api/threads/{thread}/messages", json={"text": text})
+            wait_for_status(client, thread)
+        assert client.get("/api/memory").json()["total"] == 3
+        assert len(requests) == 6
+        assert all(blocks == requests[0] for blocks in requests)
+
+        other = create_thread(client)
+        client.post(f"/api/threads/{other}/messages", json={"text": "Easy ride planned"})
+        wait_for_status(client, other)
+        shown = json.loads(requests[6]["todays-observations"])["entries"]
+        assert len(shown) == 3  # Another thread has no tool results that show them.
+
+
+@pytest.mark.parametrize("failing", ["record", "correct"])
+def test_entry_saved_by_a_failed_attempt_is_shown_on_later_messages(tmp_path, failing):
+    """The failed attempt's tool calls are not saved, so the thread's transcript lacks the entry."""
+    requests = []
+    entry_id = None
+    failed = False
+
+    async def respond(messages, info):
+        nonlocal entry_id, failed
+        requests.append(memory_blocks(messages, info))
+        prompt = latest_prompt(messages)
+        returned = latest_return(messages)
+        data = {"kind": "observation", "statement": prompt, "topics": ["legs"]}
+        if returned:
+            entry_id = returned.content["entry"]["id"]
+            if prompt == "Sore legs, not tired" or failing == "record":
+                failed = True
+                raise RuntimeError("Failure after the memory write")
+            yield "Noted"
+        elif prompt == "Tired legs" and not failed:
+            yield tool("record_memory", {"data": data, "quote": prompt})
+        elif prompt == "Sore legs, not tired" and not failed:
+            change = {"entry_id": entry_id, "expected_revision": 1, "data": data, "quote": prompt}
+            yield tool("change_memory", change)
+        else:
+            yield "Answer without a tool call"
+
+    with TestClient(
+        create_conversation_app(synthetic_agent(respond), tmp_path / "failed.sqlite3")
+    ) as client:
+        thread = create_thread(client)
+        url = f"/api/threads/{thread}"
+        client.post(f"{url}/messages", json={"text": "Tired legs"})
+        if failing == "correct":
+            wait_for_status(client, thread)
+            client.post(f"{url}/messages", json={"text": "Sore legs, not tired"})
+        wait_for_status(client, thread, "failed")
+        client.post(f"{url}/retry")
+        wait_for_status(client, thread)
+        for text in ("What now?", "And tomorrow?"):
+            client.post(f"{url}/messages", json={"text": text})
+            wait_for_status(client, thread)
+
+    [shown] = json.loads(requests[-2]["todays-observations"])["entries"]
+    expected = ("Tired legs", 1) if failing == "record" else ("Sore legs, not tired", 2)
+    assert (shown["id"], shown["statement"], shown["revision"]) == (entry_id, *expected)
+    assert requests[-1] == requests[-2]
 
 
 def test_tool_validation_rejects_fabricated_source(tmp_path):
@@ -380,7 +508,7 @@ def test_long_partial_retry_preserves_prompt_and_captures_unused_clause(
         seen.append((latest_prompt(messages), info.instructions))
         assert latest_prompt(messages) == prompt
         returned = latest_return(messages)
-        context = json.loads(info.instructions.split("CONTEXT (JSON data): ")[1])
+        context = memory_context(messages, info.instructions)
         if not returned and not context["receipts"]:
             yield tool(
                 "record_memory",
@@ -538,7 +666,7 @@ def test_mixed_kinds_partial_retry_uses_three_distinct_clauses(tmp_path):
         if returned and not failed:
             failed = True
             raise RuntimeError("Partial capture failure")
-        context = json.loads(info.instructions.split("CONTEXT (JSON data): ")[1])
+        context = memory_context(messages, info.instructions)
         committed = {r["action"] + ":" + str(r["start"]) for r in context["receipts"]}
         local_returns = [
             p

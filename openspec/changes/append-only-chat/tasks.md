@@ -24,34 +24,35 @@
 
 ## 3. Context blocks and the per-run clock
 
-- [ ] 3.1 Read the date and time once when a run starts and carry it in the run's dependencies;
+- [x] 3.1 Read the date and time once when a run starts and carry it in the run's dependencies;
   verify with a test in `tests/test_training_agent.py` that two model requests of one run with a
   tool call carry identical instructions while the patched clock advances
-- [ ] 3.2 Replace the clock, plan pointer and memory context instructions with the named append
+- [x] 3.2 Replace the clock, plan pointer and memory context instructions with the named append
   blocks `current-turn`, `current-plan`, `constraints-and-goals`, `earlier-observations`,
   `todays-observations`, `referenced-memories` and `withdrawn-memories`, computed once per run; keep
   each memory block as compact JSON on one line with all fields; move the memory read and write
   instructions to the fixed text; verify existing assertions on context
   content in `tests/test_memory_agent.py`, `tests/test_plan_context.py` and
   `tests/test_training_agent.py` pass against the new blocks
-- [ ] 3.3 Verify with an API test in `tests/test_memory_agent.py` that correcting one of several
+- [x] 3.3 Verify with an API test in `tests/test_memory_agent.py` that correcting one of several
   goals in another thread makes the thread's next request carry `constraints-and-goals` as complete,
   parseable JSON and not as a diff
-- [ ] 3.4 Set `framing_announcement="always"` for the chat agent; verify in
+- [x] 3.4 Set `framing_announcement="always"` for the chat agent; verify in
   `tests/test_append_context.py` that with the application's settings every listed model, including
   `openai:gpt-6.1-sol`, keeps the same request prefix after a change
-- [ ] 3.5 Split recent observations by recording day into `earlier-observations` and
-  `todays-observations`, each limited by `MEMORY_OBSERVATION_BUDGET`, and leave entries whose
-  current revision was recorded from a still-sent message of the thread out of `todays-observations`
-  and `referenced-memories`; verify with tests in `tests/test_memory_context.py` for the day
+- [x] 3.5 Split recent observations by recording day into `earlier-observations` and
+  `todays-observations`, each limited by `MEMORY_OBSERVATION_BUDGET`, and leave entries the thread
+  recorded out of `todays-observations` and `referenced-memories` when a still-sent tool result shows
+  their current revision; verify with tests in `tests/test_memory_context.py` for the day
   rollover, an observation recorded in the thread, one recorded in another thread, one corrected in
-  another thread, and a goal recorded in the thread
-- [ ] 3.6 Verify with an API test in `tests/test_memory_agent.py` that a thread in which the
+  another thread, and a goal recorded in the thread, and with an API test in
+  `tests/test_memory_agent.py` for an entry recorded or corrected by a failed attempt
+- [x] 3.6 Verify with an API test in `tests/test_memory_agent.py` that a thread in which the
   assistant records an observation on each of three messages receives no memory update after the
   first request
-- [ ] 3.7 Add the retry-after-midnight case for the new clock and pointer to
+- [x] 3.7 Add the retry-after-midnight case for the new clock and pointer to
   `tests/test_training_agent.py` and `tests/test_plan_context.py`; verify they pass
-- [ ] 3.8 Update `docs/application-components.md` and `docs/shared-training-memory.md` to
+- [x] 3.8 Update `docs/application-components.md` and `docs/shared-training-memory.md` to
   describe the blocks; verify `make lint` passes
 
 ## 4. Save the run's user message and derive the context start

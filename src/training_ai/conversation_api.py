@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -19,6 +20,7 @@ from starlette.routing import Route
 from training_ai import attachments
 from training_ai.attachment_api import attachment_routes
 from training_ai.attachment_store import ByteStore, LocalByteStore, MissingContent, StoreUnavailable
+from training_ai.context_blocks import context_blocks
 from training_ai.conversation_context import prepare_turn
 from training_ai.conversation_events import SSE_HEADERS, ConversationEvents, RunStream
 from training_ai.conversation_store import (
@@ -28,7 +30,6 @@ from training_ai.conversation_store import (
     ThreadDetail,
 )
 from training_ai.memory_api import memory_routes
-from training_ai.memory_context import compact
 from training_ai.memory_models import (
     MemoryContextLimit,
     MemoryLimits,
@@ -36,10 +37,10 @@ from training_ai.memory_models import (
     ThreadMemoryReceipt,
 )
 from training_ai.memory_store import MemoryStore
-from training_ai.memory_tools import ConversationMemoryDeps
 from training_ai.model_catalog import ModelCatalog
 from training_ai.plan_api import plan_routes
 from training_ai.plan_commands import OperationSource, PlanCommands
+from training_ai.plan_context import plan_pointer
 from training_ai.plan_models import PlanReceipt
 from training_ai.plan_query import PlanQuery
 from training_ai.plan_tools import PlanAccess
@@ -55,9 +56,12 @@ class ThreadResponse(ThreadDetail, total=False):
 
 
 @dataclass(frozen=True)
-class ConversationDeps(ConversationMemoryDeps):
-    """Memory deps plus plan access for one conversation turn."""
+class ConversationDeps:
+    """What the chat agent needs for one run, prepared once before it starts."""
 
+    store: MemoryStore
+    source: MemorySource
+    context: Mapping[str, str]  # Context block values by name.
     plans: PlanAccess
 
 
@@ -99,12 +103,14 @@ def create_conversation_app(
             source = MemorySource(
                 run["thread_id"], run["user_sequence"], run["id"], timestamp, timezone
             )
-            today = datetime.now(zone).date()
+            # The run's only clock reading: every request of the run and every tool use it.
+            now = datetime.now(zone)
+            today = now.date()
             prepared = prepare_turn(memory, source, today, limits)
             deps = ConversationDeps(
                 memory,
                 source,
-                compact(prepared.context),
+                context_blocks(now, source, prepared, plan_pointer(plan_query, today)),
                 PlanAccess(
                     plan_query,
                     today,

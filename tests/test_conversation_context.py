@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from context_helpers import combined, observations
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
@@ -83,7 +84,7 @@ def test_required_exact_character_boundary_unicode_and_dedup(memory_client):
     )
     with pytest.raises(MemoryContextLimit, match="MEMORY_CONTEXT_BUDGET"):
         prepare_turn(store, support, TODAY, MemoryLimits(required_budget=size - 1))
-    assert prepared.observations.entries == []
+    assert observations(prepared) == []
     assert entry["id"] == prepared.required.entries[0]["id"]
 
 
@@ -103,20 +104,20 @@ def test_observation_order_window_exact_fit_skip_large_and_no_history_starvation
     )
     support = source(memory_client, "Question")
     full = prepare_turn(store, support, TODAY)
-    assert [e["id"] for e in full.observations.entries] == [
+    assert [e["id"] for e in observations(full)] == [
         large["id"],
         dated[1]["id"],
         unknown["id"],
     ]
-    small = full.observations.entries[1]
+    small = observations(full)[1]
     size = len(compact({"entries": [small]}))
     bounded = prepare_turn(store, support, TODAY, MemoryLimits(observation_budget=size))
-    assert bounded.observations.entries == [small]
+    assert observations(bounded) == [small]
     assert [
         e["id"]
-        for e in prepare_turn(
-            store, support, TODAY, MemoryLimits(observation_budget=size - 1)
-        ).observations.entries
+        for e in observations(
+            prepare_turn(store, support, TODAY, MemoryLimits(observation_budget=size - 1))
+        )
     ] == [unknown["id"]]
 
     thread = store.conversations.create_thread()["id"]
@@ -131,7 +132,7 @@ def test_observation_order_window_exact_fit_skip_large_and_no_history_starvation
         store, fresh_source, TODAY, MemoryLimits(observation_budget=size, history_budget=1000)
     )
     assert context.history.messages == []
-    assert context.observations.entries == [small]
+    assert observations(context) == [small]
 
 
 def test_turn_with_reference_is_indivisible_and_dropping_it_releases_requirement(memory_client):
@@ -171,14 +172,14 @@ def test_turn_with_reference_is_indivisible_and_dropping_it_releases_requirement
     )
     omitted = prepare_turn(store, support, TODAY, MemoryLimits(history_budget=size - 1))
     assert omitted.history == HistoryPool()
-    assert "Historical report" not in compact(omitted.context)
+    assert "Historical report" not in compact(combined(omitted))
     store.forget(entry["id"], 1)
     withdrawn = prepare_turn(store, support, TODAY)
     assert withdrawn.history.withdrawals[0]["id"] == entry["id"]
     assert "Original stored result" in compact(withdrawn.history.messages)
-    assert "Historical report" not in compact(withdrawn.context)
+    assert "Historical report" not in compact(combined(withdrawn))
     assert (
-        prepare_turn(store, source(memory_client, "Fresh thread"), TODAY).context["withdrawals"]
+        combined(prepare_turn(store, source(memory_client, "Fresh thread"), TODAY))["withdrawals"]
         == []
     )
 
@@ -224,9 +225,9 @@ def test_source_receipt_maps_failed_capture_to_withdrawal_and_no_unrelated_tombs
     store.forget(unrelated["id"], 1)
     retry = prepare_turn(store, support, TODAY)
     assert retry.receipts[0]["status"] == "forgotten"
-    assert [e["id"] for e in retry.required.withdrawals] == [entry["id"]]
-    assert not retry.required.entries
-    assert unrelated["id"] not in compact(retry.context)
+    assert [e["id"] for e in retry.receipt_targets.withdrawals] == [entry["id"]]
+    assert not retry.required.entries and not retry.receipt_targets.entries
+    assert unrelated["id"] not in compact(combined(retry))
 
 
 def test_history_source_identity_survives_without_saved_tool_exchange(memory_client):
@@ -311,11 +312,11 @@ def test_history_references_are_found_by_id_shape_not_tool_name(memory_client):
     # The data tool's UUID is resolved; the stray UUID and non-UUID values establish nothing.
     assert [e["id"] for e in prepared.history.entries] == [referenced["id"]]
     assert prepared.history.withdrawals == []
-    assert unreferenced["id"] not in compact(prepared.context)
+    assert unreferenced["id"] not in compact(combined(prepared))
     store.forget(referenced["id"], 1)
     withdrawn = prepare_turn(store, current, TODAY)
     assert [w["id"] for w in withdrawn.history.withdrawals] == [referenced["id"]]
-    assert unreferenced["id"] not in compact(withdrawn.context)
+    assert unreferenced["id"] not in compact(combined(withdrawn))
 
 
 def test_frozen_message_fixture_decodes_and_prepares_as_history(memory_client):
@@ -371,7 +372,7 @@ def test_old_open_goal_is_required_and_pools_do_not_spend_each_others_allowance(
     current = current_source(memory_client, thread)
     unlimited = prepare_turn(store, current, TODAY)
     required_size = len(compact(unlimited.required_payload()))
-    observation_size = len(compact({"entries": unlimited.observations.entries}))
+    observation_size = len(compact({"entries": observations(unlimited)}))
     selected = prepare_turn(
         store,
         current,
@@ -381,7 +382,7 @@ def test_old_open_goal_is_required_and_pools_do_not_spend_each_others_allowance(
         ),
     )
     assert [e["id"] for e in selected.required.entries] == [open_goal["id"]]
-    assert [e["id"] for e in selected.observations.entries] == [recent["id"]]
+    assert [e["id"] for e in observations(selected)] == [recent["id"]]
     assert selected.history.messages == []
 
 
@@ -508,10 +509,10 @@ def test_prepared_turn_for_fresh_thread(memory_client):
         "receipts": [],
         "withdrawals": [],
     }
-    assert prepared.context == expected
-    assert compact(prepared.context) == compact(expected)
+    assert combined(prepared) == expected
+    assert compact(combined(prepared)) == compact(expected)
     excluded = {ended_constraint["id"], closed_goal["id"], old_observation["id"], forgotten["id"]}
-    assert excluded.isdisjoint(e["id"] for e in prepared.context["entries"])
+    assert excluded.isdisjoint(e["id"] for e in combined(prepared)["entries"])
 
 
 def test_prepared_turn_for_turn_context(memory_client):
@@ -569,7 +570,7 @@ def test_prepared_turn_for_turn_context(memory_client):
     assert [r["entry_id"] for r in receipts] == [captured["id"]]
     expected = {
         "entries": [
-            # Required: applicable constraints by ID, then receipt targets in receipt order.
+            # Required: applicable constraints by ID. Then receipt targets in receipt order.
             model_memory(constraint_entry),
             model_memory(captured),
             # Observations: the captured one is already supplied; the old one is out of window.
@@ -581,11 +582,12 @@ def test_prepared_turn_for_turn_context(memory_client):
         # Withdrawals: content-free notice for the forgotten reference in history.
         "withdrawals": [store.get(forgotten["id"])],
     }
-    assert prepared.context == expected
-    assert compact(prepared.context) == compact(expected)
+    assert combined(prepared) == expected
+    assert compact(combined(prepared)) == compact(expected)
 
-    assert prepared.required.entries == expected["entries"][:2]
-    assert prepared.observations.entries == [model_memory(recent_observation)]
+    assert prepared.required.entries == [model_memory(constraint_entry)]
+    assert prepared.receipt_targets.entries == [model_memory(captured)]
+    assert observations(prepared) == [model_memory(recent_observation)]
     assert prepared.history.entries == [model_memory(old_observation)]
     assert [m["kind"] for m in prepared.history.messages] == [
         "request",
