@@ -133,6 +133,10 @@
   with cache reads
 - [x] 8.4 Save every part the library records on the run's user message; verify with an API test in
   `tests/test_conversation_api.py` that a `thinking` setting is saved and not recorded again
+- [x] 8.5 With the user's explicit approval for paid model use, restart the context of a local thread
+  that has reasoning and a tool call on `openai:gpt-6.2-sol` and `openai:gpt-6.3-astra`; verify the
+  request without reasoning and item IDs is accepted, and that the same request with only the item
+  IDs put back is rejected
 
 ## Workflow follow-up
 
