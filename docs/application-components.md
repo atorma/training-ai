@@ -150,8 +150,8 @@ which keeps the provider's cache and earlier reasoning valid.
 
 This relies on what is saved and replayed:
 
-- When a run completes, the parts the library recorded on its user message are added to the saved
-  message: a snapshot of all blocks, or the blocks that changed. The user's own parts stay as they
+- When a run completes, all parts the library recorded on its user message are added to the saved
+  message: a snapshot of all blocks, or the blocks that changed, and any other record. The user's own parts stay as they
   were. A failed run adds nothing.
 - The message with the latest snapshot in the replayed history is the *context start*. Everything
   from there on is replayed as saved, including reasoning.
@@ -193,17 +193,22 @@ The messages, tool calls and tool results are still replayed. The next message c
 | The run moves the thread's [history start](shared-training-memory.md#what-the-assistant-sees-each-turn) | The beginning of the request changes |
 | An entry was forgotten after the context was taken | Its text must not be sent again. Applies to every such thread, whether or not its context held the entry |
 | A replayed turn from the context start on had attachments | Placeholders have replaced the content |
-| The fixed instructions or a tool changed | Both come before the conversation in a request |
 | The replayed history has no snapshot | The thread was saved before snapshots existed |
 
 - "Taken" is the start of the run that took the snapshot. A forget during that run counts as later.
 - A failed run saves nothing, so its retry decides the same way.
-- Instructions and tools are compared by the *context fingerprint*: a SHA-256 of the fixed text and
-  each tool's name, description and parameters, both the app's own and the tool server's.
-  [context_fingerprint.py](../src/training_ai/context_fingerprint.py) computes it before each run, on
-  the same connection to the tool server as the run. It is saved with the snapshot.
-- If the tools change in the middle of a run, a Claude model that verifies reasoning rejects the
-  next request. The library then repeats it without the outdated reasoning.
+
+Changed fixed instructions or tools, for example after an upgrade, are left to the library:
+
+- Fixed instructions: the library takes a new snapshot at the current message, which becomes the
+  context start.
+- Tools: the thread continues, and changed blocks are still appended.
+- A Claude model that enforces its reasoning check, such as `claude-fable-5-2`, rejects the first
+  request after either change. The library repeats it without the outdated reasoning. The response
+  reports what was dropped, so later requests of the thread ask for the drop up front and are not
+  rejected. This costs one rejected request per thread and change.
+- `claude-opus-5-5` may give no error. The reasoning from before the change then reaches the model
+  until the next context start.
 
 ## Chat attachments
 
@@ -222,7 +227,7 @@ text-only chat keeps working.
 
 How attachments reach the model:
 
-- Stored user messages keep only their text and context parts. Attachment membership lives in
+- Stored user messages keep only their text and what the library recorded. Attachment membership lives in
   SQLite.
 - The current turn, on send and on retry, gets one extra prompt part with a label and the bytes
   of each attachment: images as image content, PDFs as document content. Empty text is omitted.

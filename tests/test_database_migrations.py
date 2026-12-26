@@ -120,21 +120,16 @@ def test_thread_context_state_is_empty_after_an_upgrade_and_checked(legacy_store
     before = store.get_thread(thread_id)
     with store.connection() as db:
         migrate(db)
-    # Existing threads keep their data, start at the first message and have no fingerprint.
+    # Existing threads keep their data and start at the first message.
     assert store.get_thread(thread_id) == before
-    columns = "history_start_sequence, context_fingerprint"
     with store.connection() as db:
-        assert named_checks(db, "threads") == {
-            "ck_threads_history_start_sequence",
-            "ck_threads_context_fingerprint",
-        }
-        assert tuple(db.execute(f"SELECT {columns} FROM threads").fetchone()) == (None, None)
-        db.execute(f"UPDATE threads SET ({columns}) = (1, ?)", ("a" * 64,))
-    for column, value in (("history_start_sequence", 0), ("context_fingerprint", "a" * 63)):
-        with pytest.raises(sqlite3.IntegrityError, match=f"ck_threads_{column}"):
-            with store.connection() as db:
-                db.execute(f"UPDATE threads SET {column} = ?", (value,))
-    # Both are internal to running a turn, so the API's thread objects leave them out.
+        assert named_checks(db, "threads") == {"ck_threads_history_start_sequence"}
+        assert db.execute("SELECT history_start_sequence FROM threads").fetchone()[0] is None
+        db.execute("UPDATE threads SET history_start_sequence = 1")
+    with pytest.raises(sqlite3.IntegrityError, match="ck_threads_history_start_sequence"):
+        with store.connection() as db:
+            db.execute("UPDATE threads SET history_start_sequence = 0")
+    # It is internal to running a turn, so the API's thread objects leave it out.
     assert store.get_thread(thread_id) == before
     assert [set(thread) for thread in store.list_threads()] == [set(THREAD_COLUMNS.split(", "))]
 

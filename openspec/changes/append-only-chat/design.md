@@ -27,9 +27,10 @@ An offline spike against a fake provider endpoint (no API calls) established:
 - When the history holds no snapshot, the library takes a new one at the current message with
   current values. Change parts older than the snapshot are not sent.
 - 2.83 retries a rejected request for `claude-fable-5-2` with the provider's option to drop
-  mismatched reasoning. While old reasoning stays in the history, every later request is rejected
-  first and retried. With reasoning stripped from the turns before the snapshot, no request was
-  rejected.
+  mismatched reasoning. The accepted response reports each dropped block, the library saves that
+  report with the response, and it asks for the drop up front on the thread's later requests: one
+  rejected request per change, not one per message. With reasoning stripped from the turns before the
+  snapshot, no request was rejected.
 - With `cache: True`, cache points sit after the tools, after the fixed text and after the
   appended blocks, and the message history is cached automatically.
 
@@ -224,9 +225,6 @@ its first run takes one. No data migration is needed.
 If the app ever fails to find a snapshot that exists, the thread restarts on every message. That
 wastes cache and reasoning but sends a correct request.
 
-Besides the history start, the app stores a fingerprint of what the context was taken with (see
-Context fingerprint).
-
 ### Context restart conditions
 
 Each is decided from saved data when the run starts:
@@ -236,7 +234,6 @@ Each is decided from saved data when the run starts:
 | Window cut | This run moves the history start |
 | Forgotten memory | Any entry's `forgotten_at` is later than the context's time |
 | Attachments | A message at or after the context start, other than the current one, has attachments |
-| Instructions or tools changed | The current fingerprint differs from the thread's stored one |
 | No saved context | The included history holds no snapshot part |
 
 The forgotten-memory test restarts every thread whose context is older than the forget, whether
@@ -245,27 +242,31 @@ library parts; idle threads have a cold cache anyway, so the simple test costs l
 
 A failed run saves nothing, so a retry evaluates the same conditions and restarts again.
 
-### Context fingerprint
+### Changed instructions or tools
 
-The library notices changed fixed instructions only during the run, and does not treat a changed
-tool list as a change at all. Without help from the app, a model that verifies reasoning would
-reject every request of an affected thread once, and the library would retry each one, until
-some other condition restarted the thread. The retry leaves no trace in the returned messages.
+The app does not detect these; the library handles both.
 
-So the app computes a fingerprint when a run starts: the SHA-256 of the fixed instruction text
-and of every tool definition (name, description and parameter schema, ordered by name). The
-tools are the app's own and those the tool server lists. The toolset forgets its tool list when its
-last user disconnects, so the app keeps it connected from the fingerprint to the end of the run, and
-the run reuses the list. If the tool server cannot be reached, the run fails as it does today; the
-required memory budget is checked first, so its message is not hidden.
+- **Fixed instructions:** the library compares them with the snapshot's digest during the run and
+  takes a new snapshot at the current message. From the next message on, that message is the
+  context start, so the app leaves out the reasoning before it.
+- **Tools:** the library does not treat a changed list as a context change. The thread continues
+  with its snapshot, and changed blocks are appended as usual.
 
-The fingerprint is saved on the thread together with the run's messages whenever the run took a
-new snapshot. A run whose fingerprint differs from the stored one restarts the context.
+In both cases the first request still replays reasoning produced before the change. A model that
+enforces its check rejects it once, and the library repeats it with the option to drop mismatched
+reasoning. The accepted response reports the dropped blocks, the library saves the report with that
+response, and it asks for the drop up front on later requests. This is Anthropic's behaviour. OpenAI
+documents that its newer models drop such reasoning themselves and report it, without rejecting the
+request.
 
-The library's retry remains as a safety net for a tool list that changes in the middle of a run.
+A live check on `anthropic:claude-fable-5-2` (2026-12-26) added a tool between the second and third
+of five messages. The third took one rejected and one accepted request. The fourth and fifth took one
+request each and read almost all input from the cache.
 
-Alternative: accept the retries and store nothing. Rejected because the app's own tools change
-with most features, so every upgrade would slow all older threads on such models.
+Alternative: store a fingerprint of the instructions and tools per thread and restart the context
+when it differs. It would save the rejected request and keep outdated reasoning from models that give
+no error. It was built and then removed: it needed a column, a subclass to read the agent's
+instructions, and the tool list before each run, for one rejected request per thread and change.
 
 ### History window
 
@@ -302,7 +303,6 @@ erDiagram
     threads {
         text id PK
         integer history_start_sequence "new, nullable"
-        text context_fingerprint "new, nullable"
     }
     messages {
         text thread_id PK
@@ -319,10 +319,6 @@ One additive migration, appended to the registry:
   history_start_sequence >= 1)`.
 - No foreign key to `messages`: a composite key cannot be added by `ADD COLUMN`, and messages are
   only deleted together with their thread.
-- `threads.context_fingerprint TEXT`, nullable. `NULL` until the thread's first run under this
-  change completes. Otherwise 64 lowercase hexadecimal characters.
-- `CONSTRAINT ck_threads_context_fingerprint CHECK (context_fingerprint IS NULL OR
-  length(context_fingerprint) = 64)`.
 
 The snapshot and change parts live inside `messages.payload`. Their model is pydantic-ai's, so
 they stay in the message JSON.
@@ -344,10 +340,15 @@ they stay in the message JSON.
 - [The plan pointer and memory blocks are fixed for a run] → After the assistant edits the plan
   or memory, the same run sees the result in the tool's reply, and the blocks update on the next
   message.
-- [Every upgrade that touches instructions or tools restarts all threads once] → One uncached
-  request per thread on its next message; threads idle that long have a cold cache anyway.
-- [The fingerprint needs the tool list before each run] → The run lists the tools anyway; it reuses
-  the same connection and list.
+- [Every upgrade that touches instructions or tools changes the start of all threads' requests] → One
+  uncached request per thread on its next message, and on models that enforce the reasoning check one
+  rejected request before it.
+- [`claude-opus-5-5` may accept outdated reasoning without an error] → After a tool change, reasoning
+  about the old tool list can reach the model until the thread's next context start. Accepted: the
+  current tool list is in the same request. Reasoning is still removed at every restart, so text of a
+  forgotten memory does not return this way. Not checked live.
+- [Changed tools or instructions are not checked live on the OpenAI models] → Relies on OpenAI's and
+  pydantic-ai's documentation, which describe dropped reasoning and no rejected request.
 - [Unverified by the spike] → Attachments in the new save path, and the real provider's behaviour.
   Each has a task; the live check needs approval.
 

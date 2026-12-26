@@ -171,28 +171,6 @@ def select_receipts(selection: Selection, source: MemorySource) -> tuple[list[Pa
     return receipts, targets
 
 
-def _select_required_context(
-    selection: Selection, source: MemorySource, limits: MemoryLimits
-) -> tuple[Pool, list[Payload], Pool]:
-    """Required memory and this message's receipts, which must fit their budget together."""
-    required = select_required(selection)
-    receipts, targets = select_receipts(selection, source)
-    enforce_budget(
-        required_payload(required, receipts, targets),
-        limits.required_budget,
-        "Required memory or retry context",
-    )
-    return required, receipts, targets
-
-
-def check_required_context(
-    store: MemoryStore, source: MemorySource, today: date, limits: MemoryLimits
-) -> None:
-    """Raise `MemoryContextLimit` when the run cannot be prepared, before it needs anything else."""
-    with open_snapshot(store, today) as snapshot:
-        _select_required_context(Selection(snapshot), source, limits)
-
-
 def load_turns(
     db: sqlite3.Connection, source: MemorySource
 ) -> tuple[list[Turn], Payload, dict[int, list[Attachment]]]:
@@ -307,7 +285,6 @@ def select_thread_context(
     turns: list[Turn],
     attached: Collection[int],
     limits: MemoryLimits,
-    fingerprint: str | None,
 ) -> ThreadContext:
     """The turns from the thread's history start with the entries they reference, and today's
     observations.
@@ -372,7 +349,6 @@ def select_thread_context(
         source.thread_id,
         [turn.sequence for turn in replayed if turn.has_snapshot],
         [turn.sequence for turn in replayed if turn.has_attachments],
-        fingerprint,
     )
     context = replaying(replayed, start, taken)
     if not replayed or cost(context) <= limits.history_budget:
@@ -396,17 +372,19 @@ def prepare_turn(
     source: MemorySource,
     today: date,
     limits: MemoryLimits | None = None,
-    fingerprint: str | None = None,
 ) -> PreparedTurn:
-    """Read identities, receipts, current revisions and original messages atomically.
-
-    `fingerprint` describes the run's fixed instructions and tools; the thread's context restarts
-    when they are not the ones it was taken with."""
+    """Read identities, receipts, current revisions and original messages atomically."""
     limits = limits or MemoryLimits()
     zone = ZoneInfo(source.timezone)
     with open_snapshot(store, today) as snapshot:
         selection = Selection(snapshot)
-        required, receipts, targets = _select_required_context(selection, source, limits)
+        required = select_required(selection)
+        receipts, targets = select_receipts(selection, source)
+        enforce_budget(
+            required_payload(required, receipts, targets),
+            limits.required_budget,
+            "Required memory or retry context",
+        )
         earlier = select_observations(
             selection,
             limits.observation_days,
@@ -414,7 +392,7 @@ def prepare_turn(
             lambda entry: _recorded_before(entry, today, zone),
         )
         turns, current, files = load_turns(snapshot.db, source)
-        thread = select_thread_context(selection, source, turns, files, limits, fingerprint)
+        thread = select_thread_context(selection, source, turns, files, limits)
         plan_receipts = receipts_in(snapshot.db, source.thread_id, source.sequence)
     return PreparedTurn(
         messages=thread.messages + ModelMessagesTypeAdapter.validate_python([current]),

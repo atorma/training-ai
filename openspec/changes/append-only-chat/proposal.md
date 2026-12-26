@@ -24,7 +24,7 @@ second message of a thread. The same rewriting also defeats prompt caching.
 - The thread view shows a marker where the sent history starts, with a hint to start a new
   conversation.
 - Events that must change earlier content (a window cut, forgetting a memory, a turn that
-  carried attachments, changed instructions or tools) restart the thread's context on its next
+  carried attachments) restart the thread's context on its next
   message: a fresh context snapshot, and earlier reasoning is no longer replayed.
 - After a memory is forgotten, threads stop sending its text from their next message on.
 - pydantic-ai is upgraded from 2.55 to 2.83, which provides append-on-change instructions and
@@ -48,7 +48,7 @@ None.
 ## Impact
 
 - **Code**: turn preparation, agent instructions, run saving, thread detail API and the thread
-  view. One additive migration adds two columns to `threads`.
+  view. One additive migration adds a column to `threads`.
 - **Dependencies**: pydantic-ai 2.55 → 2.83, which brings new major versions of the provider
   SDKs.
 - **Preserved**: every existing thread, message, memory entry and attachment. Existing threads

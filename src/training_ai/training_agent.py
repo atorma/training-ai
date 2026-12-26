@@ -36,38 +36,17 @@ BASE_INSTRUCTIONS = (
 CHAT_MODEL_SETTINGS = ModelSettings(cache=True, framing_announcement="always")
 
 
-class ConversationAgent(Agent[Any, str]):
-    """An agent that tells its fixed instructions, which the library offers no way to read."""
-
-    fixed_instructions: tuple[str, ...]
-
-    def __init__(
-        self,
-        model: Model | str,
-        fixed_instructions: Sequence[str],
-        toolsets: Sequence[AbstractToolset[Any]],
-        model_settings: ModelSettings,
-    ):
-        super().__init__(
-            model,
-            instructions=list(fixed_instructions),
-            toolsets=toolsets,
-            model_settings=model_settings,
-        )
-        self.fixed_instructions = tuple(fixed_instructions)
-
-
 def build_conversation_agent(
     model: Model | str,
     base_instructions: str = BASE_INSTRUCTIONS,
     toolsets: Sequence[AbstractToolset[Any]] = (),
-) -> ConversationAgent:
+) -> Agent[Any, str]:
     """The chat agent: fixed instructions, then the context blocks prepared for each run."""
-    agent = ConversationAgent(
+    agent: Agent[Any, str] = Agent(
         model,
         # Literal text only: the library places function results after the context blocks and
         # the cache points, even when they never change.
-        fixed_instructions=[
+        instructions=[
             base_instructions,
             PLAN_READ_INSTRUCTIONS + PLAN_WRITE_INSTRUCTIONS,
             MEMORY_READ_INSTRUCTIONS + MEMORY_WRITE_INSTRUCTIONS,
@@ -82,7 +61,7 @@ def build_conversation_agent(
     return agent
 
 
-def create_conversation_agent(config: Config) -> ConversationAgent:
+def create_conversation_agent(config: Config) -> Agent[Any, str]:
     mcp_server = MCPToolset(
         config.mcp_server_url,
         headers=config.mcp_headers(),

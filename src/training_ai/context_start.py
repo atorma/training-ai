@@ -32,7 +32,6 @@ def context_time(
     thread_id: str,
     snapshots: Sequence[int],
     attached: Sequence[int],
-    fingerprint: str | None,
 ) -> str | None:
     """When the context the thread continues from was taken, or `None` when it must restart.
 
@@ -40,18 +39,15 @@ def context_time(
     snapshot and of those that had attachments.
 
     It is the start of the run that took it, not the end, so that an entry forgotten during that
-    run counts as forgotten later. `fingerprint` describes the instructions and tools of this run;
-    without one they are not compared."""
+    run counts as forgotten later.
+
+    Changed instructions or tools do not restart it here. The library takes a new snapshot when the
+    fixed instructions change, and recovers when a provider rejects reasoning because of either."""
     if not snapshots:
         return None
     start = max(snapshots)
     # Placeholders have replaced the attachments' content, so the messages are not as they were.
     if any(sequence >= start for sequence in attached):
-        return None
-    stored = db.execute(
-        "SELECT context_fingerprint FROM threads WHERE id=?", (thread_id,)
-    ).fetchone()[0]
-    if fingerprint is not None and fingerprint != stored:
         return None
     taken = db.execute(
         "SELECT created_at FROM runs WHERE thread_id=? AND user_sequence=? AND status='completed'",

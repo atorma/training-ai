@@ -17,7 +17,6 @@ erDiagram
         TEXT created_at "UTC ISO 8601"
         TEXT updated_at "UTC ISO 8601"
         INTEGER history_start_sequence "First message sent to the model; null: the first one"
-        TEXT context_fingerprint "Instructions and tools of the latest snapshot"
     }
     messages {
         TEXT thread_id PK,FK
@@ -41,7 +40,6 @@ erDiagram
 | Message key | `(thread_id, sequence)`; sequence starts at 1 within each thread. |
 | Message payload | Original requests/responses, including text, tool calls/results and timestamps. |
 | History start | `history_start_sequence` is the user message of the first turn still sent to the model (`ck_threads_history_start_sequence`: at least 1). A completed run saves it when it moved. No foreign key: `ADD COLUMN` cannot add a composite one, and messages are deleted only with their thread. |
-| Context fingerprint | `context_fingerprint` is a SHA-256 of the fixed instructions and tools (`ck_threads_context_fingerprint`: 64 characters), saved when a completed run took a new [context snapshot](application-components.md#context-restarts). |
 | Run prompt | `user_sequence` identifies the saved prompt in the same thread; no declared foreign key. |
 | Active run | Partial unique index `one_active_run` permits one `running` run per thread. |
 | Run model | Required full model id the run used (`ck_runs_model` rejects empty). Runs from before model selection (schema 6) were filled with `openai:gpt-6.1-sol`, the only model used until then. |
@@ -57,8 +55,8 @@ One completed run can append several records through tool calls and responses.
 
 The app saves a user prompt before its run, with `instructions`, `timestamp`, `run_id` and
 `conversation_id` as `null`; part timestamps remain. When the run completes, the same row gets these
-fields and the context parts PydanticAI recorded on the message (`instruction-baseline` or
-`instruction-delta`, see [context blocks](application-components.md#context-blocks)). The user's own
+fields and every part PydanticAI recorded on the message (`instruction-baseline` or
+`instruction-delta` for the context, see [context blocks](application-components.md#context-blocks)). The user's own
 parts keep their content, position and timestamp. Prompts of runs that never completed, and those
 saved by earlier versions, keep the `null` fields.
 
@@ -101,8 +99,8 @@ see [Kubernetes deployment](kubernetes-deployment.md).
 
 All schema changes and persistent data transformations use the shared, versioned migration
 runner at startup under the process ownership lock. Migration 2 names existing conversation
-constraints while preserving saved values, payload text and row ordering. Migration 7 adds the two
-nullable thread columns for the history start and context fingerprint; existing threads keep `null`.
+constraints while preserving saved values, payload text and row ordering. Migration 7 adds the
+nullable thread column for the history start; existing threads keep `null`.
 See [database migrations](database-migrations.md) for the required workflow, transaction rules,
 tests, and deployment recovery.
 

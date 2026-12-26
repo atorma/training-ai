@@ -73,9 +73,8 @@
 
 ## 5. History window
 
-- [x] 5.1 Add the migration for `threads.history_start_sequence` and
-  `threads.context_fingerprint` with `ck_threads_history_start_sequence` and
-  `ck_threads_context_fingerprint`; extend `tests/schema_checks.py` expectations and update
+- [x] 5.1 Add the migration for `threads.history_start_sequence` with
+  `ck_threads_history_start_sequence`; extend `tests/schema_checks.py` expectations and update
   `docs/data-model.md`; verify `make test` passes and the app starts on a copy of a local
   database
 - [x] 5.2 Select history from the stored start, move it to half the budget when the budget is
@@ -104,14 +103,14 @@
   after it to `referenced-memories`; verify with tests in `tests/test_memory_context.py` for a goal
   closed and a constraint ended in another thread, and that an entry recorded and closed after the
   context's time is not added
-- [x] 6.5 Compute the context fingerprint from the fixed instructions and all tool definitions
-  when a run starts, save it with the run's messages when the run took a snapshot, and restart
-  when it differs from the stored one; verify with API tests in `tests/test_conversation_api.py`
-  that a thread restarts after the fixed instructions change, after the tool server lists a
-  different tool, and not when both are unchanged
+- [x] 6.5 Leave changed fixed instructions and tools to the library; verify with an API test in
+  `tests/test_conversation_api.py` that a thread continues after the tool server adds a tool, and
+  that after the fixed instructions change it gets the context in full and the following message
+  replays no reasoning from before the change
 - [x] 6.6 Verify with a test using a fake provider endpoint that a rejected-reasoning response
-  on `anthropic:claude-fable-5-2` is retried and the run completes; no network access
-- [x] 6.7 Update `docs/application-components.md` with the restart conditions and the fingerprint
+  on `anthropic:claude-fable-5-2` is retried, the run completes and the next message is not
+  rejected; no network access
+- [x] 6.7 Update `docs/application-components.md` with the restart conditions
   and `docs/shared-training-memory.md` with the forgetting behaviour; verify `make lint` passes
 
 ## 7. History start marker
@@ -129,6 +128,11 @@
 - [x] 8.2 With the user's explicit approval for paid model use, run one local thread on
   `anthropic:claude-fable-5-2` through three messages with a tool call, a forget and an
   attachment; verify no request is rejected and that later messages report cache reads
+- [x] 8.3 With the user's explicit approval for paid model use, add a tool between two messages of a
+  local thread on `anthropic:claude-fable-5-2`; verify one rejected request, then single requests
+  with cache reads
+- [x] 8.4 Save every part the library records on the run's user message; verify with an API test in
+  `tests/test_conversation_api.py` that a `thinking` setting is saved and not recorded again
 
 ## Workflow follow-up
 

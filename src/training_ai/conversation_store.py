@@ -12,8 +12,6 @@ from typing import Any, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from pydantic_ai.messages import (
-    InstructionBaselinePart,
-    InstructionDeltaPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -24,9 +22,6 @@ from training_ai import attachments
 from training_ai.database_migrations import migrate
 
 RunStatus = Literal["running", "completed", "failed", "interrupted"]
-
-# Where the library records the context of a request: a full snapshot, or the changed blocks.
-CONTEXT_PART_KINDS = (InstructionBaselinePart.part_kind, InstructionDeltaPart.part_kind)
 
 
 def _compare_casefolded(left: str, right: str) -> int:
@@ -278,13 +273,9 @@ class ConversationStore:
         messages=(),
         prompt_as_sent: ModelMessage | None = None,
         history_start: int | None = None,
-        fingerprint: str | None = None,
     ):
         """End a run, saving the messages it added, the context sent with its user message and
-        where the history it was given started, when that is not the first message.
-
-        `fingerprint` describes the fixed instructions and tools of a run that took a new context
-        snapshot; without one the thread keeps what it has."""
+        where the history it was given started, when that is not the first message."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
@@ -309,13 +300,12 @@ class ConversationStore:
             )
             db.execute(
                 "UPDATE threads SET updated_at = ?, "
-                "history_start_sequence = COALESCE(?, history_start_sequence), "
-                "context_fingerprint = COALESCE(?, context_fingerprint) WHERE id = ?",
-                (timestamp, history_start, fingerprint, run["thread_id"]),
+                "history_start_sequence = COALESCE(?, history_start_sequence) WHERE id = ?",
+                (timestamp, history_start, run["thread_id"]),
             )
 
     def _save_sent_context(self, db, run, prompt_as_sent: ModelMessage):
-        """Add what the library recorded on the run's user message to its saved row.
+        """Add what the library recorded on the run's user message to its saved row, whatever it is.
 
         The user's own parts stay as saved: memory evidence refers to them by position, and the
         sent ones can hold attachment bytes."""
@@ -325,7 +315,7 @@ class ConversationStore:
         ).fetchone()
         saved = json.loads(row["payload"])
         [sent] = json.loads(ModelMessagesTypeAdapter.dump_json([prompt_as_sent]))
-        recorded = [p for p in sent["parts"] if p["part_kind"] in CONTEXT_PART_KINDS]
+        recorded = [p for p in sent["parts"] if p["part_kind"] != UserPromptPart.part_kind]
         payload = sent | {"parts": [*saved["parts"], *recorded]}
         db.execute(
             "UPDATE messages SET payload = ? WHERE thread_id = ? AND sequence = ?",

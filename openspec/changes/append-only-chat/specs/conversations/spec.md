@@ -7,7 +7,8 @@
 Within a thread, each model request SHALL extend the previous one: the fixed instructions and
 every earlier message SHALL be sent unchanged, and changed context (date and time, plan pointer,
 shared memory) SHALL be delivered as an update placed after the latest user message. Context
-that has not changed SHALL NOT be sent again. The only exception is a context restart.
+that has not changed SHALL NOT be sent again. The only exceptions are a context restart and a
+change to the fixed instructions or the tool list.
 
 #### Scenario: Tool call within a run
 
@@ -29,11 +30,10 @@ that has not changed SHALL NOT be sent again. The only exception is a context re
 ### Requirement: Context restart
 
 A thread's context SHALL restart on its next message when, since the context was last taken,
-the history start moved, a memory entry was forgotten, an earlier turn carried attachments, or
-the fixed instructions or the tool list changed, and when the thread has no saved context. A
-restarted request SHALL carry the current context in full in place of earlier updates and SHALL
-NOT replay reasoning from earlier turns. Their messages, tool calls and tool results SHALL still
-be replayed.
+the history start moved, a memory entry was forgotten or an earlier turn carried attachments, and
+when the thread has no saved context. A restarted request SHALL carry the current context in full in
+place of earlier updates and SHALL NOT replay reasoning from earlier turns. Their messages, tool
+calls and tool results SHALL still be replayed.
 
 #### Scenario: Message after a turn with a PDF
 
@@ -47,17 +47,6 @@ be replayed.
 - **THEN** every earlier turn within the history budget is replayed without its reasoning and
   the request carries the current context in full
 
-#### Scenario: Tool added by an upgrade
-
-- **WHEN** the user continues a thread after an upgrade that added a tool or changed the fixed
-  instructions
-- **THEN** the request carries the current context in full and no reasoning from earlier turns
-
-#### Scenario: Tool server offers different tools
-
-- **WHEN** the tool server lists a different set of tools than when the thread's context was taken
-- **THEN** the thread's next message restarts its context
-
 #### Scenario: Message after a restart
 
 - **WHEN** the user sends another message after a restarted one and none of the restart
@@ -68,13 +57,31 @@ be replayed.
 
 When a model provider rejects a request because replayed reasoning no longer matches the
 conversation it was produced in, the run SHALL continue without that reasoning instead of
-failing.
+failing. When the provider reports what was dropped, later requests of the thread SHALL NOT be
+rejected for the same reasoning again.
 
 #### Scenario: Tool list changes during a run
 
 - **WHEN** the tool server changes its tools between two model requests of one run and the
   provider rejects the replayed reasoning
 - **THEN** the run completes with an answer and the thread shows no error
+
+#### Scenario: Tool added by an upgrade
+
+- **WHEN** the user sends two messages in a thread after an upgrade that added a tool, on a provider
+  that rejects the replayed reasoning
+- **THEN** both runs complete, and only the first has a rejected request
+
+### Requirement: Changed fixed instructions
+
+After the fixed instructions change, a thread's next request SHALL carry the new instructions and
+the current context in full in place of earlier updates.
+
+#### Scenario: Instructions changed by an upgrade
+
+- **WHEN** the user continues a thread after an upgrade that changed the fixed instructions
+- **THEN** the request carries the new instructions and the current context in full, without the
+  updates sent before the upgrade
 
 ### Requirement: History start marker
 

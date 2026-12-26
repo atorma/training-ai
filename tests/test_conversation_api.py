@@ -19,13 +19,13 @@ from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.toolsets import FunctionToolset
 from starlette.testclient import TestClient
 
-from training_ai import conversation_api
+from training_ai import conversation_api, training_agent
 from training_ai.context_blocks import BLOCK_NAMES
 from training_ai.conversation_api import create_conversation_app
 from training_ai.conversation_store import ConversationStore
 from training_ai.memory_models import MemoryLimits
 from training_ai.model_catalog import ModelCatalog
-from training_ai.training_agent import build_conversation_agent
+from training_ai.training_agent import CHAT_MODEL_SETTINGS, build_conversation_agent
 
 
 def wait_for_status(client, thread_id, expected="completed"):
@@ -340,6 +340,23 @@ def test_completed_run_saves_the_context_with_its_user_message(reasoning_chat):
     assert kinds(second[len(first)]) == ["user-prompt", "instruction-delta"]
 
 
+def test_completed_run_saves_everything_the_library_records(tmp_path, monkeypatch):
+    """Not only context: with a `thinking` setting the library records that too, and reads it back."""
+    monkeypatch.setattr(
+        training_agent, "CHAT_MODEL_SETTINGS", CHAT_MODEL_SETTINGS | {"thinking": "high"}
+    )
+    with chat(ReasoningModel(), tmp_path / "chat.sqlite3") as client:
+        thread_id = create_thread(client)
+        first = send(client, thread_id, "How did my long run go?")
+        assert set(kinds(first[0])) == {
+            "user-prompt",
+            "instruction-baseline",
+            "model-settings-delta",
+        }
+        second = send(client, thread_id, "And what about tomorrow?")
+        assert "model-settings-delta" not in kinds(second[len(first)])
+
+
 def test_each_request_extends_the_previous_one(reasoning_chat):
     from test_memory_api import goal, recorded
 
@@ -443,7 +460,10 @@ def test_thread_detail_reports_where_the_sent_history_starts(tmp_path):
         assert not any("history_start_sequence" in t for t in client.get("/api/threads").json())
 
 
-def test_changed_instructions_or_tools_restart_the_context(tmp_path, hourly_clock):
+def test_thread_continues_after_its_instructions_or_tools_change(tmp_path, hourly_clock):
+    """The app leaves both to the library, which also recovers when a provider rejects the replayed
+    reasoning: `test_rejected_reasoning_is_dropped_and_later_requests_are_not_rejected`."""
+
     def list_activities(days: int) -> str:
         """Fictional activities."""
         return "None"
@@ -455,87 +475,56 @@ def test_changed_instructions_or_tools_restart_the_context(tmp_path, hourly_cloc
     path = tmp_path / "chat.sqlite3"
     model = ReasoningModel()
 
-    def fingerprint(client):
-        with client.app.state.conversation_store.connection() as db:
-            return db.execute("SELECT context_fingerprint FROM threads").fetchone()[0]
+    def reasoning(request):
+        return [content for kind, content in request[1] if kind == "thinking"]
 
+    with chat(model, path, toolsets=[FunctionToolset([list_activities])]) as client:
+        thread_id = create_thread(client)
+        send(client, thread_id, "One")
     server = FunctionToolset([list_activities])
     with chat(model, path, toolsets=[server]) as client:
-        thread_id = create_thread(client)
-        assert fingerprint(client) is None
-        send(client, thread_id, "One")
-        first = fingerprint(client)
-        assert len(first) == 64
+        # A new process with the same instructions and tools, then one more tool on the tool server.
         send(client, thread_id, "Two")
         assert_extends(*model.requests[-2:])
-    # The same instructions and tools in a new process, as after a restart of the server.
-    with chat(model, path, toolsets=[FunctionToolset([list_activities])]) as client:
-        send(client, thread_id, "Three")
-        assert_extends(*model.requests[-2:])
-        assert fingerprint(client) == first
-    with chat(model, path, "Coach kindly.", [server]) as client:
-        # A failed run saves no fingerprint, so its retry restarts too.
-        model.failures = 1
-        send(client, thread_id, "Four", "failed")
-        assert_restarted(model.requests[-1])
-        assert fingerprint(client) == first
-        client.post(f"/api/threads/{thread_id}/retry")
-        wait_for_status(client, thread_id)
-        assert_restarted(model.requests[-1])
-        second = fingerprint(client)
-        assert second != first
-        send(client, thread_id, "Five")
-        assert_extends(*model.requests[-2:])
-        # The tool server lists another tool while the app runs.
         server.add_function(get_wellness)
-        send(client, thread_id, "Six")
-        assert_restarted(model.requests[-1])
-        assert fingerprint(client) not in (first, second)
-        send(client, thread_id, "Seven")
+        messages = send(client, thread_id, "Three")
         assert_extends(*model.requests[-2:])
-
-
-def test_tool_server_is_connected_once_per_run(tmp_path):
-    class Server(FunctionToolset):
-        users = connections = 0
-
-        async def __aenter__(self):
-            self.users += 1
-            self.connections += self.users == 1
-            return await super().__aenter__()
-
-        async def __aexit__(self, *args):
-            self.users -= 1
-            return await super().__aexit__(*args)
-
-        async def get_tools(self, ctx):
-            assert self.users, "Tools listed without a connection"
-            return await super().get_tools(ctx)
-
-    server = Server()
-    with chat(ReasoningModel(), tmp_path / "chat.sqlite3", toolsets=[server]) as client:
-        thread_id = create_thread(client)
-        for n in (1, 2):
-            send(client, thread_id, f"Question {n}")
-            # The run is saved as completed just before it disconnects.
-            deadline = time.monotonic() + 5
-            while server.users and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert (server.connections, server.users) == (n, 0)
+        assert kinds(messages[-2]) == ["user-prompt", "instruction-delta"]
+    with chat(model, path, "Coach kindly.", [server]) as client:
+        messages = send(client, thread_id, "Four")
+        # The library takes a new snapshot by itself: the context is sent in full, without updates.
+        assert kinds(messages[-2]) == ["user-prompt", "instruction-baseline"]
+        instructions, parts = model.requests[-1]
+        assert "Coach kindly." in instructions
+        assert set(block_values([], instructions)) == set(BLOCK_NAMES)
+        assert not any(str(content).startswith(APPENDED) for _, content in parts)
+        assert reasoning(model.requests[-1])
+        # The app then sees that snapshot and leaves out the reasoning before it.
+        send(client, thread_id, "Five")
+        assert model.requests[-1][0] == instructions
+        assert reasoning(model.requests[-1]) == [f"Reasoning {len(model.requests) - 1}"]
+        send(client, thread_id, "Six")
+        assert_extends(*model.requests[-2:])
 
 
 @pytest.mark.filterwarnings(
     "ignore::pydantic_ai.models.anthropic.AnthropicStaleThinkingBlockWarning"
 )
-def test_rejected_reasoning_is_dropped_and_the_run_completes(tmp_path):
-    """Claude's answer when the tools change between two requests of a run; no network access."""
+def test_rejected_reasoning_is_dropped_and_later_requests_are_not_rejected(tmp_path):
+    """Claude's answers when the tools change between two requests of a run; no network access.
+
+    Once a response reports the dropped reasoning, the library asks for the drop up front."""
     bodies = []
 
-    def event_stream(*blocks, stop):
+    def event_stream(*blocks, stop, dropped=()):
         def events():
             usage = {"input_tokens": 1, "output_tokens": 1}
             message = {"id": "msg", "type": "message", "role": "assistant", "content": []}
             message |= {"model": "claude-fable-5-2", "stop_reason": None, "usage": usage}
+            message["input_transformations"] = [
+                {"type": "thinking_dropped", "path": path, "reason": "prefix_binding_mismatch"}
+                for path in dropped
+            ]
             yield {"type": "message_start", "message": message}
             for i, (block, *deltas) in enumerate(blocks):
                 yield {"type": "content_block_start", "index": i, "content_block": block}
@@ -563,7 +552,7 @@ def test_rejected_reasoning_is_dropped_and_the_run_completes(tmp_path):
                 ),
                 stop="tool_use",
             )
-        if len(bodies) == 2:
+        if "block_binding" not in bodies[-1].get("thinking", {}):
             message = (
                 "messages.1.content.0: Invalid `signature` in `thinking` block. "
                 "The block is bound to a different conversation."
@@ -573,6 +562,7 @@ def test_rejected_reasoning_is_dropped_and_the_run_completes(tmp_path):
         return event_stream(
             ({"type": "text", "text": ""}, {"type": "text_delta", "text": "Rest tomorrow."}),
             stop="end_turn",
+            dropped=["messages.1.content.0"],
         )
 
     def provider(_):
@@ -587,11 +577,15 @@ def test_rejected_reasoning_is_dropped_and_the_run_completes(tmp_path):
             thread_id = create_thread(client)
             send(client, thread_id, "What about tomorrow?")
             detail = client.get(f"/api/threads/{thread_id}").json()
-    assert last_reply(detail) == "Rest tomorrow." and "context_error" not in detail
-    assert len(bodies) == 3
+            assert last_reply(detail) == "Rest tomorrow." and "context_error" not in detail
+            assert len(bodies) == 3
+            send(client, thread_id, "And the day after?")
+    drop = {"prefix_mismatch_behavior": "drop_block"}
     assert "signed" in json.dumps(bodies[1]["messages"])
     assert "block_binding" not in json.dumps(bodies[1])
-    assert bodies[2]["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
+    # The next message is sent once, although it still replays the rejected reasoning.
+    assert [body["thinking"]["block_binding"] for body in bodies[2:]] == [drop, drop]
+    assert "signed" in json.dumps(bodies[3]["messages"])
 
 
 def test_invalid_requests_do_not_mutate_history(tmp_path):
