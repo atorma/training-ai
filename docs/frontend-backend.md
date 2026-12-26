@@ -78,7 +78,7 @@ Implemented in [conversation_api.py](../src/training_ai/conversation_api.py).
 | Response shape | Fields |
 | --- | --- |
 | Thread metadata | `id`, `title`, `created_at`, `updated_at` |
-| Thread detail | Metadata + `messages: [{sequence, payload, attachments?}]` + latest `run` or `null` + current `model`; optional `memory_receipts` and `plan_receipts` |
+| Thread detail | Metadata + `messages: [{sequence, payload, attachments?}]` + latest `run` or `null` + current `model`; optional `history_start_sequence`, `memory_receipts` and `plan_receipts` |
 | Attachment | `id`, `file_name`, `media_type`, `size_bytes`, `content_sha256` |
 | Plan summary | `id`, `kind` (`block` or `programme`), `title`, `phase`, `focus`, `start_date`, `end_date`, `version` |
 | Plan | Summary + `weeks`, `sessions` (each with `options` and their `parts`, which name the linked workout), `workouts`, `recurring`, `guidance`, `open_questions`, `sources` |
@@ -88,6 +88,12 @@ Implemented in [conversation_api.py](../src/training_ai/conversation_api.py).
 Send and retry take an optional `model`: a selectable model id from `/api/models`. Without it
 the run uses the thread's current `model`: its latest run's model while that model is still
 selectable, else the default. A model `label` is the id without its provider prefix.
+
+`history_start_sequence` is the first message still sent to the model. It is present once earlier
+turns are left out because the thread outgrew its [history
+allowance](shared-training-memory.md#what-the-assistant-sees-each-turn). The UI shows a marker above
+that message, saying that the messages above are no longer sent to the assistant and suggesting a
+new conversation for a new topic. The earlier messages stay in the thread.
 
 ## Synchronization and errors
 

@@ -727,3 +727,68 @@ test("the model picker sends the chosen model, remembers it per thread and drops
     .click();
   await expect(picker).toHaveValue("test:claude-opus-5-5");
 });
+
+test("a marker shows where the history sent to the assistant starts", async ({
+  page,
+}) => {
+  const send = async (text: string) => {
+    await page.getByRole("textbox", { name: "Message" }).fill(text);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    // The test model repeats every prompt it received.
+    await expect(
+      page.locator('.message[data-role="assistant"]').last(),
+    ).toContainText(text);
+    await expect(
+      page.getByRole("status", { name: "Generating response" }),
+    ).toHaveCount(0);
+  };
+  const marker = page.getByRole("note");
+  const longPrompt = `Compare these gears ${"52/36 and 50/34 ".repeat(450)}`;
+
+  await page.goto("/");
+  await send(longPrompt.trim());
+  await send("Which one suits hills?");
+  await expect(marker).toHaveCount(0);
+
+  await send("And flat roads?");
+  await expect(marker).toHaveText(
+    "Messages above are no longer sent to the assistant. For a new topic, start a new conversation.",
+  );
+  await page.reload();
+  await expect(marker).toHaveCount(1);
+  const prompts = page.locator('.message[data-role="user"]');
+  await expect(prompts).toHaveCount(3);
+  await expect(prompts.nth(0)).toContainText("Compare these gears");
+
+  // It stands between the answer above and the first message still sent, on a narrow screen too.
+  await page.setViewportSize({ width: 320, height: 700 });
+  // Messages off screen have an estimated height, so measure once the marker is rendered.
+  await expect(async () => {
+    const layout = await page.locator(".transcript").evaluate((transcript) => {
+      const element = (selector: string, index = 0) =>
+        transcript.querySelectorAll(selector)[index]!;
+      const note = element('[role="note"]');
+      note.scrollIntoView({ block: "center" });
+      const { top, bottom, left, right } = note.getBoundingClientRect();
+      const answerTime = element('.message[data-role="assistant"] time');
+      const question = element('.message[data-role="user"]', 1);
+      return {
+        gapAbove: top - answerTime.getBoundingClientRect().bottom,
+        gapBelow: question.getBoundingClientRect().top - bottom,
+        left,
+        right,
+      };
+    });
+    expect(layout.gapAbove).toBeGreaterThan(0);
+    expect(layout.gapAbove).toBeLessThan(100);
+    expect(layout.gapBelow).toBeGreaterThan(0);
+    expect(layout.gapBelow).toBeLessThan(100);
+    expect(layout.left).toBeGreaterThanOrEqual(0);
+    expect(layout.right).toBeLessThanOrEqual(320);
+  }).toPass({ timeout: 5000 });
+
+  // A short conversation has none.
+  await page.goto("/");
+  await send("Hello");
+  await expect(marker).toHaveCount(0);
+});

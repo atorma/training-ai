@@ -116,12 +116,12 @@
 
 ## 7. History start marker
 
-- [ ] 7.1 Report `history_start_sequence` in thread detail when set; verify with an API test in
+- [x] 7.1 Report `history_start_sequence` in thread detail when set; verify with an API test in
   `tests/test_conversation_api.py` for a cut thread and a short thread
-- [ ] 7.2 Show the marker in the thread view before the first included message; verify with a
+- [x] 7.2 Show the marker in the thread view before the first included message; verify with a
   Playwright test that opens a thread past a small configured budget and sees the marker, and
   that a short thread shows none (`make test-e2e`)
-- [ ] 7.3 Describe the marker in `docs/frontend-backend.md`; verify `make lint` passes
+- [x] 7.3 Describe the marker in `docs/frontend-backend.md`; verify `make lint` passes
 
 ## 8. Integration checks
 

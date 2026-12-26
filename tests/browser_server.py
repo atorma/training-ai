@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
 from training_ai.conversation_api import create_conversation_app
+from training_ai.memory_models import MemoryLimits
 from training_ai.model_catalog import ModelCatalog
 from training_ai.training_agent import build_conversation_agent
 
@@ -140,7 +141,13 @@ chat_models = ModelCatalog(
         "test:claude-opus-5-5": FunctionModel(stream_function=respond_as_second_model),
     },
 )
-app = create_conversation_app(agent, os.environ["DATABASE_PATH"], models=chat_models)
+# A small history budget, so that a few long messages move a thread's history start.
+app = create_conversation_app(
+    agent,
+    os.environ["DATABASE_PATH"],
+    limits=MemoryLimits(history_budget=20_000),
+    models=chat_models,
+)
 
 
 async def seed_plans(request):

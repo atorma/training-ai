@@ -20,6 +20,8 @@ export type Detail = Thread & {
   /** The thread's current model: what the next send uses unless another is picked. */
   model: string;
   context_error?: string;
+  /** The first message still sent to the model; absent while the whole thread is. */
+  history_start_sequence?: number;
   memory_receipts?: MemoryReceipt[];
   plan_receipts?: PlanReceipt[];
   messages: {

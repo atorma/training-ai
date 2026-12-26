@@ -422,6 +422,27 @@ def test_moving_the_history_start_restarts_the_context(tmp_path, hourly_clock):
         assert_extends(sent[-1], model.requests[-1])
 
 
+def test_thread_detail_reports_where_the_sent_history_starts(tmp_path):
+    model = ReasoningModel()
+    limits = MemoryLimits(history_budget=12_000)
+    with chat(model, tmp_path / "chat.sqlite3", limits=limits) as client:
+        short, long = create_thread(client), create_thread(client)
+        send(client, short, "Hello")
+        for n in range(1, 20):
+            send(client, long, f"Question {n} " + "x" * 2000)
+            detail = client.get(f"/api/threads/{long}").json()
+            first_sent = model.requests[-1][1][0][1]
+            if not first_sent.startswith("Question 1 "):
+                break
+            assert "history_start_sequence" not in detail
+        start = detail["history_start_sequence"]
+        [message] = [m for m in detail["messages"] if m["sequence"] == start]
+        assert message["payload"]["parts"][0]["content"] == first_sent
+        assert detail["messages"][0]["sequence"] == 1 < start  # Earlier ones stay visible.
+        assert "history_start_sequence" not in client.get(f"/api/threads/{short}").json()
+        assert not any("history_start_sequence" in t for t in client.get("/api/threads").json())
+
+
 def test_changed_instructions_or_tools_restart_the_context(tmp_path, hourly_clock):
     def list_activities(days: int) -> str:
         """Fictional activities."""

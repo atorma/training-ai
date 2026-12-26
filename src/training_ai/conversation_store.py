@@ -180,6 +180,14 @@ class ConversationStore:
         with self.connection() as db:
             return attachments.for_thread(db, thread_id)
 
+    def history_start(self, thread_id) -> int | None:
+        """The first message still sent to the model, or `None` while the whole thread is."""
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT history_start_sequence FROM threads WHERE id = ?", (thread_id,)
+            ).fetchone()
+            return row[0] if row else None
+
     def rename_thread(self, thread_id, title):
         with self.connection() as db:
             self._require_thread(db, thread_id)

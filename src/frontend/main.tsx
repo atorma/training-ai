@@ -139,7 +139,13 @@ function messages(detail: Detail | null): ThreadMessageLike[] {
         role: m.payload.kind === "response" ? "assistant" : "user",
         content,
         createdAt: hasTimestamp ? createdAt : undefined,
-        metadata: { custom: { hasTimestamp, attachments } },
+        metadata: {
+          custom: {
+            hasTimestamp,
+            attachments,
+            startsHistory: m.sequence === detail.history_start_sequence,
+          },
+        },
       },
     ];
   });
@@ -201,6 +207,7 @@ function MessageFooter() {
     <>
       <MessageTimestamp />
       <AssistantThinking />
+      <HistoryStart />
     </>
   );
 }
@@ -229,6 +236,30 @@ function SentAttachments() {
         onOpen={downloadAttachment}
         aria-label="Attachments"
       />
+    </div>
+  );
+}
+
+/**
+ * Marks where the history sent to the assistant starts, once earlier messages are left out. It
+ * ends the message before the start, because messages have a footer slot but no header slot.
+ */
+function HistoryStart() {
+  const nextStartsHistory = useAuiState(
+    (state) =>
+      state.thread.messages[state.message.index + 1]?.metadata.custom
+        .startsHistory,
+  );
+  if (!nextStartsHistory) return null;
+  return (
+    <div
+      role="note"
+      className="text-muted-foreground mt-8 flex items-center gap-3 text-xs before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border"
+    >
+      <p className="max-w-[85%] text-center">
+        Messages above are no longer sent to the assistant. For a new topic,
+        start a new conversation.
+      </p>
     </div>
   );
 }

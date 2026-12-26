@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 class ThreadResponse(ThreadDetail, total=False):
     model: str  # The thread's current model: what the next send uses by default.
     context_error: str
+    history_start_sequence: int  # Only once earlier messages are no longer sent to the model.
     memory_receipts: list[ThreadMemoryReceipt]
     plan_receipts: list[PlanReceipt]
 
@@ -275,6 +276,9 @@ def create_conversation_app(
         error = context_errors.get(thread_id)
         if error and detail["run"] and detail["run"]["id"] == error[0]:
             detail["context_error"] = error[1]
+        history_start = store.history_start(thread_id)
+        if history_start is not None:
+            detail["history_start_sequence"] = history_start
         receipts = memory.receipts(thread_id)
         if receipts:
             detail["memory_receipts"] = receipts
