@@ -53,9 +53,9 @@ Before each answer the server reads one consistent snapshot and prepares three t
 2. **Recent observations**: reports from the last 30 days by default, and undated ones, newest
    first, as many as fit. They come in two groups: those recorded before today and those recorded
    today, each with its own allowance.
-3. **History**: the newest complete earlier turns of the thread, as many as fit, with the
-   current revision of every memory entry they referenced, or a withdrawal notice if that entry
-   has since been forgotten.
+3. **History**: the complete earlier turns of the thread from its history start, with the current
+   revision of every memory entry they referenced, or a withdrawal notice if that entry has since
+   been forgotten.
 
 These reach the model as separate named blocks, listed in
 [application-components.md](application-components.md#context-blocks). Observations are recorded
@@ -74,8 +74,13 @@ Each has its own allowance. A long thread must not crowd out a running ban, and 
 must not starve recent observations, so the bounds are independent and an unused allowance never
 transfers. If required memory alone does not fit, the turn fails before the model runs with a
 visible message; the prompt is kept and retry works once memory is managed or the allowance
-raised. The other two omit what does not fit; older observations stay reachable through the
-search tool.
+raised. Observations that do not fit are left out; they stay reachable through the search tool.
+
+History starts at the thread's first message. When it no longer fits its allowance, the start moves
+forward to a turn from which it fits half of it, and stays there until the allowance is full again.
+Moving the start on every message would change the beginning of every request, so the provider's
+cache and earlier reasoning would be lost each time. If even the newest turn is larger than half the
+allowance, the history is empty for that message. Omitted turns stay saved and visible.
 
 Example: three weeks ago the assistant read an observation about knee pain and planned around
 it, and that tool result sits in history with the entry's id. The report has since been
@@ -120,7 +125,7 @@ and a stale edit gets a conflict with a reload action instead of overwriting ano
 | --- | ---: | --- |
 | `MEMORY_CONTEXT_BUDGET` | `12000` | Required memory and retry receipts; overflow fails the turn or request |
 | `MEMORY_OBSERVATION_BUDGET` | `4000` | Recent observations, for each of the two groups; what does not fit is left out |
-| `CONVERSATION_HISTORY_BUDGET` | `64000` | Earlier turns with their attached revisions and notices |
+| `CONVERSATION_HISTORY_BUDGET` | `200000` | Earlier turns with their attached revisions and notices; saved instructions and context snapshots do not count |
 | `MEMORY_OBSERVATION_DAYS` | `30` | How recent an observation must be to be offered automatically |
 | `TIMEZONE` | `UTC` | Date interpretation for chat messages and manual edits |
 

@@ -26,7 +26,7 @@ class Config:
     memory_observation_days: int = 30
     memory_context_budget: int = 12000
     memory_observation_budget: int = 4000
-    conversation_history_budget: int = 64000
+    conversation_history_budget: int = 200000
     database_path: str | Path = "data/conversations.sqlite3"
     attachment_bucket: str | None = None
     attachment_prefix: str = ""
@@ -90,7 +90,7 @@ def load_config() -> Config:
         observation_days = int(os.getenv("MEMORY_OBSERVATION_DAYS", "30"))
         context_budget = int(os.getenv("MEMORY_CONTEXT_BUDGET", "12000"))
         observation_budget = int(os.getenv("MEMORY_OBSERVATION_BUDGET", "4000"))
-        history_budget = int(os.getenv("CONVERSATION_HISTORY_BUDGET", "64000"))
+        history_budget = int(os.getenv("CONVERSATION_HISTORY_BUDGET", "200000"))
         if not 1 <= observation_days <= 3650 or any(
             not 2000 <= value <= 1000000
             for value in (context_budget, observation_budget, history_budget)

@@ -109,7 +109,7 @@ ESLint/Prettier, and TypeScript. Keep the Ruff hook revision aligned with its Py
 - `DATABASE_PATH` - SQLite file for web threads (default: `data/conversations.sqlite3`).
 - `MEMORY_OBSERVATION_DAYS` - Recent observation window (default: 30 days).
 - `MEMORY_CONTEXT_BUDGET` / `MEMORY_OBSERVATION_BUDGET` / `CONVERSATION_HISTORY_BUDGET` -
-  Independent compact JSON character allowances (12,000 / 4,000 / 64,000).
+  Independent compact JSON character allowances (12,000 / 4,000 / 200,000).
 
 For OpenAI models using reasoning with MCP tools, select the Responses API explicitly,
 for example `MODEL=openai-responses:gpt-6.1-sol`. PydanticAI 2 also defaults `openai:` to Responses;

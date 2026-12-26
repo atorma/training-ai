@@ -75,6 +75,8 @@ class PreparedTurn:
     earlier_observations: Pool
     todays_observations: Pool
     history: HistoryPool
+    # The user message the history starts at, saved when the run completes; `None` for the first.
+    history_start: int | None = None
     # The current message's attachments; the caller loads their bytes into the last message.
     attachments: list[Attachment] = field(default_factory=list)
     # Plan writes this message already committed, so a retried run refers to them.
@@ -254,11 +256,15 @@ def _before_context_start(message: ModelMessage) -> ModelMessage:
 
 
 def _history_projection(models: list[ModelMessage]) -> list[Payload]:
-    """JSON projection used for costing; historical instructions are replaced, not replayed."""
+    """JSON projection used for costing, without what is not sent as messages: the copies of the
+    instructions and the snapshots that record them."""
     projection = ModelMessagesTypeAdapter.dump_python(models, mode="json")
     for message in projection:
         if message["kind"] == "request":
             message.pop("instructions", None)
+            message["parts"] = [
+                p for p in message["parts"] if p["part_kind"] != InstructionBaselinePart.part_kind
+            ]
     return projection
 
 
@@ -273,23 +279,63 @@ def _recorded_in_thread(db: sqlite3.Connection, thread_id: str) -> dict[str, int
     }
 
 
+@dataclass(frozen=True)
+class ReplayedTurn:
+    """One earlier turn and what selection needs to know about it."""
+
+    start: int  # The sequence of its user message.
+    models: list[ModelMessage]
+    projection: list[Payload]
+    refs: set[str]
+    shown: set[tuple[str, int]]
+
+
+@dataclass(frozen=True)
+class ThreadContext:
+    """What a run gets from its thread."""
+
+    todays_observations: Pool
+    history: HistoryPool
+    messages: list[ModelMessage]
+    history_start: int | None
+
+
+def _history_start(db: sqlite3.Connection, thread_id: str) -> int | None:
+    return db.execute(
+        "SELECT history_start_sequence FROM threads WHERE id=?", (thread_id,)
+    ).fetchone()[0]
+
+
 def select_thread_context(
     selection: Selection, source: MemorySource, turns: list[Turn], limits: MemoryLimits
-) -> tuple[Pool, HistoryPool, list[ModelMessage]]:
-    """Today's observations, the replayed turns with the entries they reference, and their messages.
+) -> ThreadContext:
+    """The turns from the thread's history start with the entries they reference, and today's
+    observations.
 
-    Turns fill newest first and stop at the first one that does not fit with its references. The
-    pools depend on which turns are replayed: an entry recorded in this thread is left out when a
-    tool result in one of them shows its current revision. A failed attempt's tool results are not
-    saved, so what it recorded stays in. An entry recorded elsewhere stays in even when a tool
+    The start stays put while the history fits its budget, so that each request extends the
+    previous one. When it does not fit, the start moves to the earliest turn from which the
+    history fits half the budget, or to the current message when even the newest turn does not.
+
+    The pools depend on which turns are replayed: an entry recorded in this thread is left out when
+    a tool result in one of them shows its current revision. A failed attempt's tool results are
+    not saved, so what it recorded stays in. An entry recorded elsewhere stays in even when a tool
     result shows it: dropping it after a lookup would change its block."""
     snapshot = selection.snapshot
     zone = ZoneInfo(source.timezone)
     recorded = _recorded_in_thread(snapshot.db, source.thread_id)
 
-    def pools(
-        shown: set[tuple[str, int]], refs: set[str], messages: list[Payload]
-    ) -> tuple[Pool, HistoryPool]:
+    def load(turn: Turn) -> ReplayedTurn:
+        models = ModelMessagesTypeAdapter.validate_python([p for _, p in turn])
+        return ReplayedTurn(
+            turn[0][0],
+            models,
+            _history_projection(models),
+            turn_refs(snapshot.db, source.thread_id, turn),
+            _shown_revisions(turn),
+        )
+
+    def replaying(replayed: list[ReplayedTurn], start: int | None) -> ThreadContext:
+        shown = {revision for turn in replayed for revision in turn.shown}
         trial = selection.fork()
         trial.supplied.update(e for e, revision in recorded.items() if (e, revision) in shown)
         observations = select_observations(
@@ -298,26 +344,29 @@ def select_thread_context(
             limits.observation_budget,
             lambda entry: not _recorded_before(entry, snapshot.today, zone),
         )
-        history = HistoryPool(messages=messages)
+        history = HistoryPool(messages=[m for turn in replayed for m in turn.projection])
         # Ordered by ID, so an entry that another turn mentions again leaves the block unchanged.
-        for entry_id in sorted(refs):
+        for entry_id in sorted({ref for turn in replayed for ref in turn.refs}):
             trial.add(history, entry_id)
-        return observations, history
+        return ThreadContext(
+            observations, history, [m for turn in replayed for m in turn.models], start
+        )
 
-    shown: set[tuple[str, int]] = set()
-    refs: set[str] = set()
-    selected: list[ModelMessage] = []
-    observations, history = pools(shown, refs, [])
-    for turn in reversed(turns):
-        shown = shown | _shown_revisions(turn)
-        refs = refs | turn_refs(snapshot.db, source.thread_id, turn)
-        models = ModelMessagesTypeAdapter.validate_python([p for _, p in turn])
-        candidate = pools(shown, refs, _history_projection(models) + history.messages)
-        if len(compact(candidate[1].payload())) > limits.history_budget:
+    def cost(context: ThreadContext) -> int:
+        return len(compact(context.history.payload()))
+
+    start = _history_start(snapshot.db, source.thread_id)
+    replayed = [load(turn) for turn in turns if start is None or turn[0][0] >= start]
+    context = replaying(replayed, start)
+    if not replayed or cost(context) <= limits.history_budget:
+        return context
+    context = replaying([], source.sequence)
+    for i in reversed(range(len(replayed))):
+        candidate = replaying(replayed[i:], replayed[i].start)
+        if cost(candidate) > limits.history_budget // 2:
             break
-        observations, history = candidate
-        selected = models + selected
-    return observations, history, selected
+        context = candidate
+    return context
 
 
 def _recorded_before(entry: MemoryEntry, today: date, zone: ZoneInfo) -> bool:
@@ -347,16 +396,18 @@ def prepare_turn(
             lambda entry: _recorded_before(entry, today, zone),
         )
         turns, current, current_files = load_turns(snapshot.db, source)
-        todays, history, selected = select_thread_context(selection, source, turns, limits)
+        thread = select_thread_context(selection, source, turns, limits)
         plan_receipts = receipts_in(snapshot.db, source.thread_id, source.sequence)
     return PreparedTurn(
-        messages=from_context_start(selected) + ModelMessagesTypeAdapter.validate_python([current]),
+        messages=from_context_start(thread.messages)
+        + ModelMessagesTypeAdapter.validate_python([current]),
         required=required,
         receipts=receipts,
         receipt_targets=targets,
         earlier_observations=earlier,
-        todays_observations=todays,
-        history=history,
+        todays_observations=thread.todays_observations,
+        history=thread.history,
+        history_start=thread.history_start,
         attachments=current_files,
         plan_receipts=plan_receipts,
     )

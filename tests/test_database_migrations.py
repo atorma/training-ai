@@ -6,11 +6,18 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.test import TestModel
+from schema_checks import named_checks
 from starlette.testclient import TestClient
 
 from training_ai.conversation_api import create_conversation_app
-from training_ai.conversation_store import ConversationStore
-from training_ai.database_migrations import MIGRATIONS, Migration, _conversation_naming, migrate
+from training_ai.conversation_store import THREAD_COLUMNS, ConversationStore
+from training_ai.database_migrations import (
+    MIGRATIONS,
+    Migration,
+    _conversation_naming,
+    migrate,
+    thread_context_state,
+)
 
 
 @pytest.fixture
@@ -88,7 +95,8 @@ def test_pending_migrations_run_in_order_once_and_keep_store_writable(legacy_sto
     assert after["title"] == before["title"]
     assert after["messages"] == before["messages"]
     assert after["run"]["id"] == before["run"]["id"]
-    assert after["archived"] == 1
+    with store.connection() as db:
+        assert db.execute("SELECT archived FROM threads").fetchall()[0][0] == 1
     new_thread = store.create_thread()
     run = store.start_run(new_thread["id"], "New message after upgrade", model="test")
     store.finish_run(run["id"], "completed")
@@ -102,6 +110,33 @@ def test_pending_migrations_run_in_order_once_and_keep_store_writable(legacy_sto
             == 0
         )
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_thread_context_state_is_empty_after_an_upgrade_and_checked(legacy_store):
+    store, thread_id = legacy_store
+    version = MIGRATIONS.index(thread_context_state)
+    with store.connection() as db:
+        migrate(db, MIGRATIONS[:version])
+    before = store.get_thread(thread_id)
+    with store.connection() as db:
+        migrate(db)
+    # Existing threads keep their data, start at the first message and have no fingerprint.
+    assert store.get_thread(thread_id) == before
+    columns = "history_start_sequence, context_fingerprint"
+    with store.connection() as db:
+        assert named_checks(db, "threads") == {
+            "ck_threads_history_start_sequence",
+            "ck_threads_context_fingerprint",
+        }
+        assert tuple(db.execute(f"SELECT {columns} FROM threads").fetchone()) == (None, None)
+        db.execute(f"UPDATE threads SET ({columns}) = (1, ?)", ("a" * 64,))
+    for column, value in (("history_start_sequence", 0), ("context_fingerprint", "a" * 63)):
+        with pytest.raises(sqlite3.IntegrityError, match=f"ck_threads_{column}"):
+            with store.connection() as db:
+                db.execute(f"UPDATE threads SET {column} = ?", (value,))
+    # Both are internal to running a turn, so the API's thread objects leave them out.
+    assert store.get_thread(thread_id) == before
+    assert [set(thread) for thread in store.list_threads()] == [set(THREAD_COLUMNS.split(", "))]
 
 
 def test_failed_migration_rolls_back_schema_data_and_version(legacy_store):
@@ -198,7 +233,7 @@ def test_named_schema_migration_preserves_rows_rowids_and_payload_bytes(tmp_path
     with sqlite3.connect(path) as db:
         migrate(db)
         assert db.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
-        assert db.execute("SELECT rowid, * FROM threads ORDER BY rowid").fetchall() == [
+        assert db.execute(f"SELECT rowid, {THREAD_COLUMNS} FROM threads ORDER BY 1").fetchall() == [
             (9, "t1", "雪\nline", "same", "same"),
             (31, "t2", "second", "same", "same"),
         ]

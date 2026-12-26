@@ -150,7 +150,9 @@ def create_conversation_app(
                         # the last one of the history it was given.
                         prompt_as_sent = event.result.all_messages()[len(messages) - 1]
                         new = attachments.without_content(event.result.new_messages())
-                        store.finish_run(run["id"], "completed", new, prompt_as_sent)
+                        store.finish_run(
+                            run["id"], "completed", new, prompt_as_sent, prepared.history_start
+                        )
                     yield event
         except MemoryContextLimit as exc:
             context_errors[run["thread_id"]] = (run["id"], str(exc))

@@ -34,6 +34,10 @@ def _compare_casefolded(left: str, right: str) -> int:
     return (left > right) - (left < right)
 
 
+# The columns of `Thread`; the others are internal to running a turn.
+THREAD_COLUMNS = "id, title, created_at, updated_at"
+
+
 class Thread(TypedDict):
     id: str
     title: str
@@ -125,7 +129,9 @@ class ConversationStore:
         with self.connection() as db:
             return [
                 cast(Thread, dict(row))
-                for row in db.execute("SELECT * FROM threads ORDER BY updated_at DESC, id")
+                for row in db.execute(
+                    f"SELECT {THREAD_COLUMNS} FROM threads ORDER BY updated_at DESC, id"
+                )
             ]
 
     def create_thread(self) -> Thread:
@@ -145,7 +151,9 @@ class ConversationStore:
         return thread
 
     def _require_thread(self, db, thread_id) -> Thread:
-        row = db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
+        row = db.execute(
+            f"SELECT {THREAD_COLUMNS} FROM threads WHERE id = ?", (thread_id,)
+        ).fetchone()
         if row is None:
             raise MissingThread
         return cast(Thread, dict(row))
@@ -256,9 +264,15 @@ class ConversationStore:
         return ModelMessagesTypeAdapter.validate_python([m["payload"] for m in thread["messages"]])
 
     def finish_run(
-        self, run_id, status: RunStatus, messages=(), prompt_as_sent: ModelMessage | None = None
+        self,
+        run_id,
+        status: RunStatus,
+        messages=(),
+        prompt_as_sent: ModelMessage | None = None,
+        history_start: int | None = None,
     ):
-        """End a run, saving the messages it added and the context sent with its user message."""
+        """End a run, saving the messages it added, the context sent with its user message and
+        where the history it was given started, when that is not the first message."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
@@ -282,7 +296,9 @@ class ConversationStore:
                 (status, timestamp, run_id),
             )
             db.execute(
-                "UPDATE threads SET updated_at = ? WHERE id = ?", (timestamp, run["thread_id"])
+                "UPDATE threads SET updated_at = ?, "
+                "history_start_sequence = COALESCE(?, history_start_sequence) WHERE id = ?",
+                (timestamp, history_start, run["thread_id"]),
             )
 
     def _save_sent_context(self, db, run, prompt_as_sent: ModelMessage):

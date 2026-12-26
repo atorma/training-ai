@@ -637,6 +637,20 @@ def run_models(db: Connection) -> None:
     db.execute("ALTER TABLE runs ALTER COLUMN model SET NOT NULL")
 
 
+def thread_context_state(db: Connection) -> None:
+    """Where a thread's replayed history starts and what its context was taken with."""
+    db.execute(
+        "ALTER TABLE threads ADD COLUMN history_start_sequence INTEGER "
+        "CONSTRAINT ck_threads_history_start_sequence CHECK "
+        "(history_start_sequence IS NULL OR history_start_sequence >= 1)"
+    )
+    db.execute(
+        "ALTER TABLE threads ADD COLUMN context_fingerprint TEXT "
+        "CONSTRAINT ck_threads_context_fingerprint CHECK "
+        "(context_fingerprint IS NULL OR length(context_fingerprint) = 64)"
+    )
+
+
 # Position is the schema version: append migrations; never reorder or edit applied ones.
 MIGRATIONS = (
     initial_schema,
@@ -645,6 +659,7 @@ MIGRATIONS = (
     chat_attachments,
     coach_training_plans,
     run_models,
+    thread_context_state,
 )
 
 

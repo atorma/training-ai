@@ -16,6 +16,8 @@ erDiagram
         TEXT title
         TEXT created_at "UTC ISO 8601"
         TEXT updated_at "UTC ISO 8601"
+        INTEGER history_start_sequence "First message sent to the model; null: the first one"
+        TEXT context_fingerprint "Reserved, always null so far"
     }
     messages {
         TEXT thread_id PK,FK
@@ -38,6 +40,8 @@ erDiagram
 | Ownership | One implicit application owner; no user table or owner column. |
 | Message key | `(thread_id, sequence)`; sequence starts at 1 within each thread. |
 | Message payload | Original requests/responses, including text, tool calls/results and timestamps. |
+| History start | `history_start_sequence` is the user message of the first turn still sent to the model (`ck_threads_history_start_sequence`: at least 1). A completed run saves it when it moved. No foreign key: `ADD COLUMN` cannot add a composite one, and messages are deleted only with their thread. |
+| Context fingerprint | `context_fingerprint` is meant for a SHA-256 of the fixed instructions and tools (`ck_threads_context_fingerprint`: 64 characters). Nothing writes it yet. |
 | Run prompt | `user_sequence` identifies the saved prompt in the same thread; no declared foreign key. |
 | Active run | Partial unique index `one_active_run` permits one `running` run per thread. |
 | Run model | Required full model id the run used (`ck_runs_model` rejects empty). Runs from before model selection (schema 6) were filled with `openai:gpt-6.1-sol`, the only model used until then. |
@@ -97,9 +101,10 @@ see [Kubernetes deployment](kubernetes-deployment.md).
 
 All schema changes and persistent data transformations use the shared, versioned migration
 runner at startup under the process ownership lock. Migration 2 names existing conversation
-constraints while preserving saved values, payload text and row ordering. See [database
-migrations](database-migrations.md) for the required workflow, transaction rules, tests, and
-deployment recovery.
+constraints while preserving saved values, payload text and row ordering. Migration 7 adds the two
+nullable thread columns for the history start and context fingerprint; existing threads keep `null`.
+See [database migrations](database-migrations.md) for the required workflow, transaction rules,
+tests, and deployment recovery.
 
 ## Chat attachments
 
@@ -326,7 +331,7 @@ revision/topic/source/receipt through explicit forward migrations; there is no m
 [Memory context](../src/training_ai/memory_context.py) reads one consistent snapshot and
 selects required constraints and open goals plus separately bounded recent observations; any
 agent can use it. [Conversation context](../src/training_ai/conversation_context.py) adds the
-turn's retry receipts and the newest complete history with current revisions or withdrawal
+turn's retry receipts and the complete history from the thread's start with current revisions or withdrawal
 notices for referenced entries. Historical memory results are never rewritten. Unknown IDs do
 not prove withdrawal. See [shared training memory](shared-training-memory.md) for budgets,
 precedence, lifecycle and the preserved-history forgetting scope.

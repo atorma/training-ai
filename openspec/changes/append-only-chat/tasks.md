@@ -73,18 +73,18 @@
 
 ## 5. History window
 
-- [ ] 5.1 Add the migration for `threads.history_start_sequence` and
+- [x] 5.1 Add the migration for `threads.history_start_sequence` and
   `threads.context_fingerprint` with `ck_threads_history_start_sequence` and
   `ck_threads_context_fingerprint`; extend `tests/schema_checks.py` expectations and update
   `docs/data-model.md`; verify `make test` passes and the app starts on a copy of a local
   database
-- [ ] 5.2 Select history from the stored start, move it to half the budget when the budget is
+- [x] 5.2 Select history from the stored start, move it to half the budget when the budget is
   exceeded, and save it with the run's messages; raise the default of
   `CONVERSATION_HISTORY_BUDGET` to 200,000 in config, `.env.example`, `README.md` and
   `docs/shared-training-memory.md`; verify with tests in `tests/test_conversation_context.py`
   for a thread under the budget, a cut, the window staying put on the next message, and a cut in
   a failed run followed by a retry
-- [ ] 5.3 Exclude saved instruction text and snapshot parts from the history cost; verify with a
+- [x] 5.3 Exclude saved instruction text and snapshot parts from the history cost; verify with a
   test in `tests/test_conversation_context.py`
 
 ## 6. Context restarts

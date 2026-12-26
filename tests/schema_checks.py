@@ -1,4 +1,7 @@
-"""Shared relational checks: every foreign key needs a parent unique key and a child index."""
+"""Shared relational checks: every foreign key needs a parent unique key and a child index, and
+check constraints have names."""
+
+import re
 
 
 def foreign_key_coverage(db, tables) -> int:
@@ -24,3 +27,11 @@ def foreign_key_coverage(db, tables) -> int:
             assert parent in indexes(rows[0][2], unique=True), (table, parent)
             total += 1
     return total
+
+
+def named_checks(db, table) -> set[str]:
+    """The names of a table's check constraints; asserts that every one is named."""
+    [sql] = db.execute("SELECT sql FROM sqlite_schema WHERE name = ?", (table,)).fetchone()
+    names = re.findall(r"CONSTRAINT\s+(ck_\w+)\s+CHECK", sql)
+    assert len(names) == len(re.findall(r"\bCHECK\b", sql)), sql
+    return set(names)

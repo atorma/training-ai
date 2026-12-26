@@ -2,6 +2,8 @@
 
 import json
 import os
+import time
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -11,6 +13,8 @@ from context_helpers import combined, observations, user_prompts
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
     InstructionBaselinePart,
+    InstructionDeltaPart,
+    InstructionPart,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
@@ -20,8 +24,10 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 from starlette.testclient import TestClient
+from test_conversation_api import create_thread, wait_for_status
 from test_memory_api import constraint, goal, observation, record, recorded, source
 
 from training_ai.conversation_api import create_conversation_app
@@ -34,6 +40,7 @@ from training_ai.memory_models import (
     MemorySource,
     model_memory,
 )
+from training_ai.training_agent import build_conversation_agent
 
 TODAY = date(2026, 10, 15)
 
@@ -210,7 +217,7 @@ def test_history_selects_contiguous_newest_complete_turns_and_keeps_current_prom
     )
     prompt = "雪" * 70000
     support = current_source(memory_client, thread, prompt)
-    prepared = prepare_turn(store, support, TODAY, MemoryLimits(history_budget=1500))
+    prepared = prepare_turn(store, support, TODAY, MemoryLimits(history_budget=3000))
     projected = compact(prepared.history.payload())
     assert "Newest small answer" in projected
     assert "Old small answer" not in projected and "Middle large question" not in projected
@@ -685,3 +692,130 @@ def test_only_the_latest_snapshot_is_continued_and_reasoning_before_it_is_left_o
     without = from_context_start([*turn(1), *turn(2)])
     assert not any(isinstance(p, ThinkingPart) for m in without for p in m.parts)
     assert user_prompts(without) == ["Question 1", "Question 2"]
+
+
+HISTORY = MemoryLimits(history_budget=6000)  # Five or six of the turns above.
+
+
+def history_start(memory_client, thread):
+    with memory_client.app.state.conversation_store.connection() as db:
+        query = "SELECT history_start_sequence FROM threads WHERE id = ?"
+        return db.execute(query, (thread,)).fetchone()[0]
+
+
+def test_history_start_moves_only_when_the_budget_is_exceeded(memory_client):
+    store = memory_client.app.state.memory_store
+    thread = store.conversations.create_thread()["id"]
+    starts, costs, asked = [], [], []
+    for n in range(1, 13):
+        source = current_source(memory_client, thread, f"Question {n}")
+        prepared = prepare_turn(store, source, TODAY, HISTORY)
+        starts.append(prepared.history_start)
+        costs.append(len(compact(prepared.history.payload())))
+        asked.append([int(p.split()[1]) for p in user_prompts(prepared.messages)])
+        # A failed run saves no start, and the retry leaves out the same turns.
+        store.conversations.finish_run(source.run_id, "failed")
+        assert history_start(memory_client, thread) == (starts[-2] if n > 1 else None)
+        retry = store.conversations.start_run(thread, model="test")
+        again = prepare_turn(store, replace(source, run_id=retry["id"]), TODAY, HISTORY)
+        assert (again.messages, again.history_start) == (prepared.messages, starts[-1])
+        store.conversations.finish_run(
+            retry["id"],
+            "completed",
+            [ModelResponse(parts=[TextPart(f"Answer {n} " + "x" * 500)])],
+            history_start=again.history_start,
+        )
+        assert history_start(memory_client, thread) == starts[-1]
+
+    cuts = [i for i in range(1, 12) if starts[i] != starts[i - 1]]
+    assert starts[0] is None and len(cuts) >= 2
+    assert max(costs) <= HISTORY.history_budget
+    for i, numbers in enumerate(asked):
+        assert numbers == list(range(numbers[0], i + 2))  # Contiguous, up to the current one.
+        if starts[i] is not None:
+            assert starts[i] == 2 * numbers[0] - 1  # The sequence of the first one's prompt.
+        if i in cuts:
+            # Half the budget at most, and another turn would not have fitted.
+            assert costs[i] <= HISTORY.history_budget // 2 < costs[i] + costs[1]
+        elif i:
+            assert numbers[:-1] == asked[i - 1]
+
+
+def test_history_is_empty_when_the_newest_turn_exceeds_half_the_budget(memory_client):
+    store = memory_client.app.state.memory_store
+    thread = store.conversations.create_thread()["id"]
+    for n in (1, 2):
+        finish_turn(memory_client, thread, f"Question {n}", [ModelResponse(parts=[TextPart("A")])])
+    big = [ModelResponse(parts=[TextPart("y" * 5000)])]
+    finish_turn(memory_client, thread, "Question 3", big)
+    source = current_source(memory_client, thread, "Question 4")
+    prepared = prepare_turn(store, source, TODAY, HISTORY)
+    assert user_prompts(prepared.messages) == ["Question 4"]
+    assert prepared.history == HistoryPool()
+    assert prepared.history_start == source.sequence == 7
+
+
+def test_saved_instructions_and_snapshots_do_not_count_as_history(memory_client):
+    store = memory_client.app.state.memory_store
+    costs = []
+    for size in (0, 50_000):
+        snapshot = InstructionBaselinePart(
+            instructions=[InstructionPart("i" * size, name="current-plan", on_change="append")]
+        )
+        change = InstructionDeltaPart(id="agent:current-turn", content="Changed clock")
+        thread = store.conversations.create_thread()["id"]
+        for n, part in ((1, snapshot), (2, change)):
+            source = current_source(memory_client, thread, f"Question {n}")
+            sent = ModelRequest(parts=[UserPromptPart("As sent"), part], instructions="i" * size)
+            answer = [ModelResponse(parts=[TextPart("Answer")], timestamp=source.timestamp)]
+            store.conversations.finish_run(source.run_id, "completed", answer, sent)
+        source = current_source(memory_client, thread, "Question 3")
+        prepared = prepare_turn(store, source, TODAY)
+        projected = compact(prepared.history.payload())
+        assert "instruction-baseline" not in projected and "iiii" not in projected
+        assert "Changed clock" in projected  # Changes are sent as messages, so they count.
+        costs.append(len(projected))
+        # The library still gets the snapshot.
+        assert isinstance(prepared.messages[0].parts[-1], InstructionBaselinePart)
+        assert prepared.history_start is None
+    assert abs(costs[0] - costs[1]) < 50  # Timestamps vary in length.
+
+
+def test_history_start_is_saved_with_a_completed_chat_run(tmp_path):
+    requests = []
+    failed = False
+
+    async def respond(messages, info):
+        nonlocal failed
+        requests.append(user_prompts(messages))
+        if requests[-1][0] != "Question 1" and not failed:
+            failed = True
+            raise RuntimeError("Synthetic failure of the first run with a cut")
+        yield "z" * 1000
+
+    agent = build_conversation_agent(FunctionModel(stream_function=respond))
+    app = create_conversation_app(agent, tmp_path / "window.sqlite3", limits=HISTORY)
+    with TestClient(app) as client:
+        thread = create_thread(client)
+        url = f"/api/threads/{thread}"
+        for n in range(1, 20):
+            client.post(f"{url}/messages", json={"text": f"Question {n}"})
+            while client.get(url).json()["run"]["status"] == "running":
+                time.sleep(0.01)
+            if failed:
+                break
+        assert failed and history_start(client, thread) is None
+        client.post(f"{url}/retry")
+        wait_for_status(client, thread)
+        assert requests[-1] == requests[-2]
+        start = history_start(client, thread)
+        prompts = {
+            m["sequence"]: m["payload"]["parts"][0]["content"]
+            for m in client.get(url).json()["messages"]
+        }
+        assert prompts[start] == requests[-1][0]
+        assert prompts[1] == "Question 1"  # Still saved and shown in the thread.
+        client.post(f"{url}/messages", json={"text": "Next"})
+        wait_for_status(client, thread)
+        assert requests[-1] == [*requests[-2], "Next"]
+        assert history_start(client, thread) == start

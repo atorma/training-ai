@@ -756,6 +756,7 @@ def test_oversized_new_tool_result_uses_normal_provider_failure_without_truncati
     from test_memory_api import observation, record
 
     requests = 0
+    limits = MemoryLimits(history_budget=60_000)
     prompt = "Retrieve all historical reports then compare gearing"
 
     async def respond(messages, info):
@@ -767,12 +768,14 @@ def test_oversized_new_tool_result_uses_normal_provider_failure_without_truncati
             yield tool("search_memory", {"kind": "observation", "limit": 100})
         else:
             assert len(returned.content["entries"]) == 40
-            assert len(json.dumps(returned.content)) > 64000
+            assert len(json.dumps(returned.content)) > limits.history_budget
             assert all(len(e["statement"]) == 1500 for e in returned.content["entries"])
             raise RuntimeError("Simulated provider context capacity rejection")
 
     with TestClient(
-        create_conversation_app(synthetic_agent(respond), tmp_path / "tool-overflow.sqlite3")
+        create_conversation_app(
+            synthetic_agent(respond), tmp_path / "tool-overflow.sqlite3", limits=limits
+        )
     ) as client:
         for i in range(40):
             record(
