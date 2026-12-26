@@ -125,8 +125,8 @@
 
 ## 8. Integration checks
 
-- [ ] 8.1 Run `make lint`, `make test` and `make test-e2e`; verify all pass
-- [ ] 8.2 With the user's explicit approval for paid model use, run one local thread on
+- [x] 8.1 Run `make lint`, `make test` and `make test-e2e`; verify all pass
+- [x] 8.2 With the user's explicit approval for paid model use, run one local thread on
   `anthropic:claude-fable-5-2` through three messages with a tool call, a forget and an
   attachment; verify no request is rejected and that later messages report cache reads
 
