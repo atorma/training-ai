@@ -21,7 +21,9 @@ from training_ai import attachments
 from training_ai.attachment_api import attachment_routes
 from training_ai.attachment_store import ByteStore, LocalByteStore, MissingContent, StoreUnavailable
 from training_ai.context_blocks import context_blocks
-from training_ai.conversation_context import prepare_turn
+from training_ai.context_fingerprint import context_fingerprint, open_toolsets
+from training_ai.context_start import has_snapshot
+from training_ai.conversation_context import check_required_context, prepare_turn
 from training_ai.conversation_events import SSE_HEADERS, ConversationEvents, RunStream
 from training_ai.conversation_store import (
     ConversationStore,
@@ -44,6 +46,7 @@ from training_ai.plan_context import plan_pointer
 from training_ai.plan_models import PlanReceipt
 from training_ai.plan_query import PlanQuery
 from training_ai.plan_tools import PlanAccess
+from training_ai.training_agent import ConversationAgent
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +84,7 @@ def create_conversation_app(
     byte_store = byte_store or LocalByteStore(Path(database_path).parent / "attachments")
     limits = limits or MemoryLimits()
     zone = ZoneInfo(timezone)
+    fixed_instructions = agent.fixed_instructions if isinstance(agent, ConversationAgent) else ()
     tasks = set()
     events = ConversationEvents()
     event_loop: asyncio.AbstractEventLoop | None = None
@@ -106,54 +110,65 @@ def create_conversation_app(
             # The run's only clock reading: every request of the run and every tool use it.
             now = datetime.now(zone)
             today = now.date()
-            prepared = prepare_turn(memory, source, today, limits)
-            deps = ConversationDeps(
-                memory,
-                source,
-                context_blocks(now, source, prepared, plan_pointer(plan_query, today)),
-                PlanAccess(
-                    plan_query,
-                    today,
-                    plan_commands,
-                    byte_store,
-                    OperationSource(run["thread_id"], run["user_sequence"]),
-                    {
-                        a["id"]: a
-                        for files in store.message_attachments(run["thread_id"]).values()
-                        for a in files
-                    },
-                    extraction_agent,
-                    run["model"],
-                    models.model(run["model"]),
-                ),
-            )
-            messages = prepared.messages
-            if prepared.attachments:
-                contents = [
-                    await asyncio.to_thread(read_bytes, a["content_sha256"])
-                    for a in prepared.attachments
-                ]
-                messages = [
-                    *messages[:-1],
-                    attachments.with_content(messages[-1], prepared.attachments, contents),
-                ]
-            async with agent.run_stream_events(
-                model=models.model(run["model"]),
-                message_history=messages,
-                deps=deps,
-                conversation_id=run["thread_id"],
-                run_id=run["id"],
-            ) as stream:
-                async for event in stream:
-                    if isinstance(event, AgentRunResultEvent):
-                        # The library records context snapshots and changes on the user message,
-                        # the last one of the history it was given.
-                        prompt_as_sent = event.result.all_messages()[len(messages) - 1]
-                        new = attachments.without_content(event.result.new_messages())
-                        store.finish_run(
-                            run["id"], "completed", new, prompt_as_sent, prepared.history_start
-                        )
-                    yield event
+            # Before connecting to the tool server, whose failure would hide this error.
+            check_required_context(memory, source, today, limits)
+            async with open_toolsets(agent.toolsets):
+                fingerprint = await context_fingerprint(
+                    fixed_instructions, agent.toolsets, models.model(run["model"])
+                )
+                prepared = prepare_turn(memory, source, today, limits, fingerprint)
+                deps = ConversationDeps(
+                    memory,
+                    source,
+                    context_blocks(now, source, prepared, plan_pointer(plan_query, today)),
+                    PlanAccess(
+                        plan_query,
+                        today,
+                        plan_commands,
+                        byte_store,
+                        OperationSource(run["thread_id"], run["user_sequence"]),
+                        {
+                            a["id"]: a
+                            for files in store.message_attachments(run["thread_id"]).values()
+                            for a in files
+                        },
+                        extraction_agent,
+                        run["model"],
+                        models.model(run["model"]),
+                    ),
+                )
+                messages = prepared.messages
+                if prepared.attachments:
+                    contents = [
+                        await asyncio.to_thread(read_bytes, a["content_sha256"])
+                        for a in prepared.attachments
+                    ]
+                    messages = [
+                        *messages[:-1],
+                        attachments.with_content(messages[-1], prepared.attachments, contents),
+                    ]
+                async with agent.run_stream_events(
+                    model=models.model(run["model"]),
+                    message_history=messages,
+                    deps=deps,
+                    conversation_id=run["thread_id"],
+                    run_id=run["id"],
+                ) as stream:
+                    async for event in stream:
+                        if isinstance(event, AgentRunResultEvent):
+                            # The library records context snapshots and changes on the user message,
+                            # the last one of the history it was given.
+                            prompt_as_sent = event.result.all_messages()[len(messages) - 1]
+                            new = attachments.without_content(event.result.new_messages())
+                            store.finish_run(
+                                run["id"],
+                                "completed",
+                                new,
+                                prompt_as_sent,
+                                prepared.history_start,
+                                fingerprint if has_snapshot(prompt_as_sent) else None,
+                            )
+                        yield event
         except MemoryContextLimit as exc:
             context_errors[run["thread_id"]] = (run["id"], str(exc))
             store.finish_run(run["id"], "failed")

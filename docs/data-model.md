@@ -17,7 +17,7 @@ erDiagram
         TEXT created_at "UTC ISO 8601"
         TEXT updated_at "UTC ISO 8601"
         INTEGER history_start_sequence "First message sent to the model; null: the first one"
-        TEXT context_fingerprint "Reserved, always null so far"
+        TEXT context_fingerprint "Instructions and tools of the latest snapshot"
     }
     messages {
         TEXT thread_id PK,FK
@@ -41,7 +41,7 @@ erDiagram
 | Message key | `(thread_id, sequence)`; sequence starts at 1 within each thread. |
 | Message payload | Original requests/responses, including text, tool calls/results and timestamps. |
 | History start | `history_start_sequence` is the user message of the first turn still sent to the model (`ck_threads_history_start_sequence`: at least 1). A completed run saves it when it moved. No foreign key: `ADD COLUMN` cannot add a composite one, and messages are deleted only with their thread. |
-| Context fingerprint | `context_fingerprint` is meant for a SHA-256 of the fixed instructions and tools (`ck_threads_context_fingerprint`: 64 characters). Nothing writes it yet. |
+| Context fingerprint | `context_fingerprint` is a SHA-256 of the fixed instructions and tools (`ck_threads_context_fingerprint`: 64 characters), saved when a completed run took a new [context snapshot](application-components.md#context-restarts). |
 | Run prompt | `user_sequence` identifies the saved prompt in the same thread; no declared foreign key. |
 | Active run | Partial unique index `one_active_run` permits one `running` run per thread. |
 | Run model | Required full model id the run used (`ck_runs_model` rejects empty). Runs from before model selection (schema 6) were filled with `openai:gpt-6.1-sol`, the only model used until then. |

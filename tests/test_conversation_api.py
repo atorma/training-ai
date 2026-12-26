@@ -2,21 +2,28 @@ import asyncio
 import json
 import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx2
 import pytest
-from context_helpers import block_values, user_prompts
+from anthropic import AsyncAnthropic
+from context_helpers import APPENDED, block_values, user_prompts
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, is_retry
+from pydantic_ai.models import infer_model, override_allow_model_requests
 from pydantic_ai.models.function import DeltaThinkingPart, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.toolsets import FunctionToolset
 from starlette.testclient import TestClient
 
 from training_ai import conversation_api
 from training_ai.context_blocks import BLOCK_NAMES
 from training_ai.conversation_api import create_conversation_app
 from training_ai.conversation_store import ConversationStore
+from training_ai.memory_models import MemoryLimits
 from training_ai.model_catalog import ModelCatalog
 from training_ai.training_agent import build_conversation_agent
 
@@ -260,9 +267,24 @@ class ReasoningModel:
             yield f"Answer {n}"
 
 
+def assert_restarted(request):
+    """The request has every context block in its instructions and replays no reasoning."""
+    instructions, parts = request
+    assert set(block_values([], instructions)) == set(BLOCK_NAMES)
+    assert not any(kind == "thinking" for kind, _ in parts)
+    assert not any(str(content).startswith(APPENDED) for _, content in parts)
+
+
+def assert_extends(earlier, later):
+    """The later request repeats the earlier one, then adds reasoning and more."""
+    assert later[0] == earlier[0]
+    assert later[1][: len(earlier[1])] == earlier[1]
+    assert later[1][len(earlier[1])][0] == "thinking"
+
+
 @pytest.fixture
-def reasoning_chat(tmp_path, monkeypatch):
-    """The real chat agent on a reasoning model, with a clock that moves an hour per message."""
+def hourly_clock(monkeypatch):
+    """A clock that moves an hour per message, so that every message has changed context."""
 
     class HourlyDatetime(datetime):
         current = datetime(2026, 5, 4, 8, tzinfo=UTC)
@@ -273,9 +295,20 @@ def reasoning_chat(tmp_path, monkeypatch):
             return cls.current.astimezone(tz)
 
     monkeypatch.setattr(conversation_api, "datetime", HourlyDatetime)
+
+
+@contextmanager
+def chat(model, path, base="Coach.", toolsets=(), limits=None):
+    """The real chat agent on a scripted model."""
+    agent = build_conversation_agent(FunctionModel(stream_function=model.respond), base, toolsets)
+    with TestClient(create_conversation_app(agent, path, limits=limits)) as client:
+        yield client
+
+
+@pytest.fixture
+def reasoning_chat(tmp_path, hourly_clock):
     model = ReasoningModel()
-    agent = build_conversation_agent(FunctionModel(stream_function=model.respond))
-    with TestClient(create_conversation_app(agent, tmp_path / "chat.sqlite3")) as client:
+    with chat(model, tmp_path / "chat.sqlite3") as client:
         yield client, model
 
 
@@ -361,6 +394,183 @@ def test_failed_run_saves_nothing_and_its_retry_sends_the_same_request(reasoning
     assert [kind for kind, _ in first] == [kind for kind, _ in retry]
     assert first[:-1] == retry[:-1]
     assert "T10:00:00" in first[-1][1] and "T11:00:00" in retry[-1][1]
+
+
+def test_moving_the_history_start_restarts_the_context(tmp_path, hourly_clock):
+    from test_memory_api import observation, recorded
+
+    model = ReasoningModel()
+    limits = MemoryLimits(history_budget=12_000)
+    with chat(model, tmp_path / "chat.sqlite3", limits=limits) as client:
+        entry = recorded(client, observation("Tired legs"))
+        thread_id = create_thread(client)
+        send(client, thread_id, "Question 1 " + "x" * 5000)
+        # Forgetting makes the second message take the snapshot, so that the cut keeps its turn.
+        client.request("DELETE", f"/api/memory/{entry['id']}", json={"expected_revision": 1})
+        sent = []
+        for n in range(2, 20):
+            send(client, thread_id, f"Question {n}")
+            sent.append(model.requests[-1])
+            if not sent[-1][1][0][1].startswith("Question 1 "):
+                break
+        assert_restarted(sent[0])
+        for earlier, later in zip(sent[:-2], sent[1:-1], strict=True):
+            assert_extends(earlier, later)
+        assert len(sent) > 2 and sent[-1][1][0] == ("user-prompt", "Question 2")
+        assert_restarted(sent[-1])
+        send(client, thread_id, "Next")
+        assert_extends(sent[-1], model.requests[-1])
+
+
+def test_changed_instructions_or_tools_restart_the_context(tmp_path, hourly_clock):
+    def list_activities(days: int) -> str:
+        """Fictional activities."""
+        return "None"
+
+    def get_wellness(day: str) -> str:
+        """Fictional wellness."""
+        return "None"
+
+    path = tmp_path / "chat.sqlite3"
+    model = ReasoningModel()
+
+    def fingerprint(client):
+        with client.app.state.conversation_store.connection() as db:
+            return db.execute("SELECT context_fingerprint FROM threads").fetchone()[0]
+
+    server = FunctionToolset([list_activities])
+    with chat(model, path, toolsets=[server]) as client:
+        thread_id = create_thread(client)
+        assert fingerprint(client) is None
+        send(client, thread_id, "One")
+        first = fingerprint(client)
+        assert len(first) == 64
+        send(client, thread_id, "Two")
+        assert_extends(*model.requests[-2:])
+    # The same instructions and tools in a new process, as after a restart of the server.
+    with chat(model, path, toolsets=[FunctionToolset([list_activities])]) as client:
+        send(client, thread_id, "Three")
+        assert_extends(*model.requests[-2:])
+        assert fingerprint(client) == first
+    with chat(model, path, "Coach kindly.", [server]) as client:
+        # A failed run saves no fingerprint, so its retry restarts too.
+        model.failures = 1
+        send(client, thread_id, "Four", "failed")
+        assert_restarted(model.requests[-1])
+        assert fingerprint(client) == first
+        client.post(f"/api/threads/{thread_id}/retry")
+        wait_for_status(client, thread_id)
+        assert_restarted(model.requests[-1])
+        second = fingerprint(client)
+        assert second != first
+        send(client, thread_id, "Five")
+        assert_extends(*model.requests[-2:])
+        # The tool server lists another tool while the app runs.
+        server.add_function(get_wellness)
+        send(client, thread_id, "Six")
+        assert_restarted(model.requests[-1])
+        assert fingerprint(client) not in (first, second)
+        send(client, thread_id, "Seven")
+        assert_extends(*model.requests[-2:])
+
+
+def test_tool_server_is_connected_once_per_run(tmp_path):
+    class Server(FunctionToolset):
+        users = connections = 0
+
+        async def __aenter__(self):
+            self.users += 1
+            self.connections += self.users == 1
+            return await super().__aenter__()
+
+        async def __aexit__(self, *args):
+            self.users -= 1
+            return await super().__aexit__(*args)
+
+        async def get_tools(self, ctx):
+            assert self.users, "Tools listed without a connection"
+            return await super().get_tools(ctx)
+
+    server = Server()
+    with chat(ReasoningModel(), tmp_path / "chat.sqlite3", toolsets=[server]) as client:
+        thread_id = create_thread(client)
+        for n in (1, 2):
+            send(client, thread_id, f"Question {n}")
+            # The run is saved as completed just before it disconnects.
+            deadline = time.monotonic() + 5
+            while server.users and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert (server.connections, server.users) == (n, 0)
+
+
+@pytest.mark.filterwarnings(
+    "ignore::pydantic_ai.models.anthropic.AnthropicStaleThinkingBlockWarning"
+)
+def test_rejected_reasoning_is_dropped_and_the_run_completes(tmp_path):
+    """Claude's answer when the tools change between two requests of a run; no network access."""
+    bodies = []
+
+    def event_stream(*blocks, stop):
+        def events():
+            usage = {"input_tokens": 1, "output_tokens": 1}
+            message = {"id": "msg", "type": "message", "role": "assistant", "content": []}
+            message |= {"model": "claude-fable-5-2", "stop_reason": None, "usage": usage}
+            yield {"type": "message_start", "message": message}
+            for i, (block, *deltas) in enumerate(blocks):
+                yield {"type": "content_block_start", "index": i, "content_block": block}
+                for delta in deltas:
+                    yield {"type": "content_block_delta", "index": i, "delta": delta}
+                yield {"type": "content_block_stop", "index": i}
+            yield {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": usage}
+            yield {"type": "message_stop"}
+
+        text = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events())
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, text=text)
+
+    def handle(request):
+        bodies.append(json.loads(request.content))
+        if len(bodies) == 1:
+            return event_stream(
+                (
+                    {"type": "thinking", "thinking": "", "signature": ""},
+                    {"type": "thinking_delta", "thinking": "Look it up"},
+                    {"type": "signature_delta", "signature": "signed"},
+                ),
+                (
+                    {"type": "tool_use", "id": "call-1", "name": "search_memory", "input": {}},
+                    {"type": "input_json_delta", "partial_json": "{}"},
+                ),
+                stop="tool_use",
+            )
+        if len(bodies) == 2:
+            message = (
+                "messages.1.content.0: Invalid `signature` in `thinking` block. "
+                "The block is bound to a different conversation."
+            )
+            error = {"type": "invalid_request_error", "message": message}
+            return httpx2.Response(400, json={"type": "error", "error": error})
+        return event_stream(
+            ({"type": "text", "text": ""}, {"type": "text_delta", "text": "Rest tomorrow."}),
+            stop="end_turn",
+        )
+
+    def provider(_):
+        http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+        client = AsyncAnthropic(api_key="test", http_client=http, max_retries=0)
+        return AnthropicProvider(anthropic_client=client)
+
+    with override_allow_model_requests(True):
+        model = infer_model("anthropic:claude-fable-5-2", provider_factory=provider)
+        app = create_conversation_app(build_conversation_agent(model), tmp_path / "chat.sqlite3")
+        with TestClient(app) as client:
+            thread_id = create_thread(client)
+            send(client, thread_id, "What about tomorrow?")
+            detail = client.get(f"/api/threads/{thread_id}").json()
+    assert last_reply(detail) == "Rest tomorrow." and "context_error" not in detail
+    assert len(bodies) == 3
+    assert "signed" in json.dumps(bodies[1]["messages"])
+    assert "block_binding" not in json.dumps(bodies[1])
+    assert bodies[2]["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
 
 
 def test_invalid_requests_do_not_mutate_history(tmp_path):

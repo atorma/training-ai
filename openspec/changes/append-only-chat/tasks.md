@@ -89,29 +89,29 @@
 
 ## 6. Context restarts
 
-- [ ] 6.1 Restart the context when the run moves the history start; verify with an API test
+- [x] 6.1 Restart the context when the run moves the history start; verify with an API test
   that the request after a cut has no earlier reasoning and carries the context in full, and
   that the following request extends it
-- [ ] 6.2 Restart when an entry was forgotten after the context's time; verify with API tests in
+- [x] 6.2 Restart when an entry was forgotten after the context's time; verify with API tests in
   `tests/test_memory_api.py` or `tests/test_memory_agent.py` for a forget in another thread, a
   forget during a run (no restart until the next message), and a forgotten entry that a replayed
   tool result references (withdrawal notice present); remove the expected-failure mark
   from the `forget` case of `test_inflight_context_stays_prepared_and_next_turn_is_fresh`
-- [ ] 6.3 Restart on the message after a turn with attachments; verify with an API test in
+- [x] 6.3 Restart on the message after a turn with attachments; verify with an API test in
   `tests/test_attachment_api.py` that the request carries the placeholder, the context in full
   and no earlier reasoning
-- [ ] 6.4 Add constraints and goals that were recorded before the context's time and ended or closed
+- [x] 6.4 Add constraints and goals that were recorded before the context's time and ended or closed
   after it to `referenced-memories`; verify with tests in `tests/test_memory_context.py` for a goal
   closed and a constraint ended in another thread, and that an entry recorded and closed after the
   context's time is not added
-- [ ] 6.5 Compute the context fingerprint from the fixed instructions and all tool definitions
+- [x] 6.5 Compute the context fingerprint from the fixed instructions and all tool definitions
   when a run starts, save it with the run's messages when the run took a snapshot, and restart
   when it differs from the stored one; verify with API tests in `tests/test_conversation_api.py`
   that a thread restarts after the fixed instructions change, after the tool server lists a
   different tool, and not when both are unchanged
-- [ ] 6.6 Verify with a test using a fake provider endpoint that a rejected-reasoning response
+- [x] 6.6 Verify with a test using a fake provider endpoint that a rejected-reasoning response
   on `anthropic:claude-fable-5-2` is retried and the run completes; no network access
-- [ ] 6.7 Update `docs/application-components.md` with the restart conditions and the fingerprint
+- [x] 6.7 Update `docs/application-components.md` with the restart conditions and the fingerprint
   and `docs/shared-training-memory.md` with the forgetting behaviour; verify `make lint` passes
 
 ## 7. History start marker

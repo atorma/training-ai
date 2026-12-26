@@ -42,7 +42,8 @@ latest version of a block replaces all earlier ones; a block that is not repeate
 - earlier-observations: recent observations recorded before today.
 - todays-observations: observations recorded today, except those recorded in this conversation
   that its tool results already show.
-- referenced-memories: current revisions of other entries this conversation has used.
+- referenced-memories: current revisions of other entries this conversation has used, and of
+  constraints and goals from its context that have since been ended or closed.
 - withdrawn-memories: notices for forgotten entries this conversation has used.
 
 The memory blocks are JSON data.

@@ -132,7 +132,7 @@ whose values are computed once when a run starts:
 | `constraints-and-goals` | Applicable constraints and open goals, always complete | Rarely |
 | `earlier-observations` | Recent observations whose current revision was recorded before today | About daily |
 | `todays-observations` | Observations recorded today, except this thread's own that a replayed tool result shows | When another thread or a failed attempt records one |
-| `referenced-memories` | Current revisions of other entries the replayed turns mention, with the same exception | Rarely |
+| `referenced-memories` | Current revisions of other entries the replayed turns mention, and of constraints and goals ended or closed since the context was taken, with the same exception | Rarely |
 | `withdrawn-memories` | Notices for forgotten entries the replayed turns or retry receipts mention | Rarely |
 | `current-plan` | The plan pointer | About daily, or after a plan edit |
 | `current-turn` | Date and time, the message's source date and timezone, and on a retry the receipts of the failed attempt with their entries | Every run |
@@ -157,8 +157,6 @@ This relies on what is saved and replayed:
   from there on is replayed as saved, including reasoning.
 - Turns before the context start are replayed without snapshots and reasoning, and without the
   provider's item IDs: OpenAI rejects an item whose reasoning item is missing.
-- A history without a snapshot, such as a thread saved before this existed, starts a new one at the
-  current message.
 
 The library behaviour below was checked offline against the pinned version, and
 [test_append_context.py](../tests/test_append_context.py) fails if an upgrade changes it.
@@ -181,6 +179,31 @@ tag at the start of the instructions. By default it adds that text at the first 
 rewrites the start of the request once per thread. The chat therefore sets
 `framing_announcement="always"`, which puts it in the first request. The other models listed get no
 such text.
+
+### Context restarts
+
+A restart leaves every snapshot out of the replayed history, so the library takes a new one at the
+current message. That request has all blocks in its instructions and no earlier updates or reasoning.
+The messages, tool calls and tool results are still replayed. The next message continues from there.
+
+[context_start.py](../src/training_ai/context_start.py) decides it from saved data when a run starts:
+
+| Condition | Why |
+| --- | --- |
+| The run moves the thread's [history start](shared-training-memory.md#what-the-assistant-sees-each-turn) | The beginning of the request changes |
+| An entry was forgotten after the context was taken | Its text must not be sent again. Applies to every such thread, whether or not its context held the entry |
+| A replayed turn from the context start on had attachments | Placeholders have replaced the content |
+| The fixed instructions or a tool changed | Both come before the conversation in a request |
+| The replayed history has no snapshot | The thread was saved before snapshots existed |
+
+- "Taken" is the start of the run that took the snapshot. A forget during that run counts as later.
+- A failed run saves nothing, so its retry decides the same way.
+- Instructions and tools are compared by the *context fingerprint*: a SHA-256 of the fixed text and
+  each tool's name, description and parameters, both the app's own and the tool server's.
+  [context_fingerprint.py](../src/training_ai/context_fingerprint.py) computes it before each run, on
+  the same connection to the tool server as the run. It is saved with the snapshot.
+- If the tools change in the middle of a run, a Claude model that verifies reasoning rejects the
+  next request. The library then repeats it without the outdated reasoning.
 
 ## Chat attachments
 

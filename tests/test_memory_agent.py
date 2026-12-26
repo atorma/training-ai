@@ -4,7 +4,7 @@ import asyncio
 import json
 
 import pytest
-from context_helpers import block_values, current_context, memory_context, user_prompts
+from context_helpers import APPENDED, block_values, current_context, memory_context, user_prompts
 from pydantic_ai.messages import ModelMessagesTypeAdapter, is_retry
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from starlette.testclient import TestClient
@@ -261,6 +261,89 @@ def test_entry_saved_by_a_failed_attempt_is_shown_on_later_messages(tmp_path, fa
     assert requests[-1] == requests[-2]
 
 
+def appended_context(messages):
+    """All context appended to the conversation, also what a later value has replaced."""
+    contents = (str(p.content) for m in messages for p in m.parts if p.part_kind == "user-prompt")
+    return "".join(content for content in contents if content.startswith(APPENDED))
+
+
+def test_forgetting_elsewhere_restarts_the_context_of_a_thread_that_received_the_entry(tmp_path):
+    from test_memory_api import observation, recorded
+
+    requests = []
+    entry = None
+
+    async def respond(messages, info):
+        requests.append((messages, info.instructions))
+        if latest_prompt(messages) == "How is my knee?" and latest_return(messages) is None:
+            yield tool("get_memory", {"entry_id": entry["id"]})
+        else:
+            yield "Noted"
+
+    with TestClient(
+        create_conversation_app(synthetic_agent(respond), tmp_path / "forget.sqlite3")
+    ) as client:
+        entry = recorded(client, observation("Sore left knee"))
+        thread = create_thread(client)
+        # The snapshot holds the first wording and an update the corrected one.
+        for text in ("How is my knee?", "And after the correction?"):
+            client.post(f"/api/threads/{thread}/messages", json={"text": text})
+            saved = wait_for_status(client, thread)["messages"]
+            data = entry["data"] | {"statement": "Sore left knee, outer side"}
+            client.patch(f"/api/memory/{entry['id']}", json={"expected_revision": 1, "data": data})
+        messages, instructions = requests[-1]
+        assert "Sore left knee" in instructions
+        assert "Sore left knee, outer side" in appended_context(messages)
+
+        client.request("DELETE", f"/api/memory/{entry['id']}", json={"expected_revision": 2})
+        for text in ("What now?", "And tomorrow?"):
+            client.post(f"/api/threads/{thread}/messages", json={"text": text})
+            wait_for_status(client, thread)
+            messages, instructions = requests[-1]
+            assert "Sore left knee" not in instructions + appended_context(messages)
+            # The turn that read the entry is replayed as it was, with a notice.
+            [returned] = [p for m in messages for p in m.parts if p.part_kind == "tool-return"]
+            assert returned.content["statement"] == "Sore left knee"
+            [notice] = memory_context(messages, instructions)["withdrawals"]
+            assert (notice["id"], notice["status"]) == (entry["id"], "forgotten")
+        assert requests[-1][1] == requests[-2][1]  # One restart, not one per message.
+        assert client.get(f"/api/threads/{thread}").json()["messages"][: len(saved)] == saved
+
+
+def test_forgetting_during_a_run_restarts_the_context_on_the_next_message(tmp_path):
+    from test_memory_api import observation, recorded
+
+    requests = []
+    entry = None
+
+    async def respond(messages, info):
+        requests.append((messages, info.instructions))
+        if latest_prompt(messages) != "Forget my knee":
+            yield "Noted"
+        elif len(requests) == 2:
+            yield tool(
+                "forget_memory",
+                {"entry_id": entry["id"], "expected_revision": 1, "quote": "Forget my knee"},
+            )
+        elif len(requests) == 3:
+            yield {0: DeltaToolCall(name="search_memory", json_args="{}", tool_call_id="second")}
+        else:
+            yield "Forgotten"
+
+    with TestClient(
+        create_conversation_app(synthetic_agent(respond), tmp_path / "own-forget.sqlite3")
+    ) as client:
+        entry = recorded(client, observation("Sore left knee"))
+        thread = create_thread(client)
+        for text in ("Hello", "Forget my knee", "What now?"):
+            client.post(f"/api/threads/{thread}/messages", json={"text": text})
+            wait_for_status(client, thread)
+    assert len(requests) == 5
+    *before, (messages, instructions) = requests
+    assert len({sent for _, sent in before}) == 1 and "Sore left knee" in before[0][1]
+    assert "Sore left knee" not in instructions + appended_context(messages)
+
+
 def test_tool_validation_rejects_fabricated_source(tmp_path):
     async def respond(messages, info):
         if any(is_retry(p) for p in messages[-1].parts):
@@ -417,15 +500,7 @@ def test_required_overflow_fails_before_provider_use(tmp_path, future_ending):
         "end",
         "close",
         "resume",
-        pytest.param(
-            "forget",
-            marks=pytest.mark.xfail(
-                raises=AssertionError,
-                strict=True,
-                reason="append-only-chat 6.2: forgetting does not restart the context yet, so the "
-                "thread's snapshot and earlier updates still hold the entry's text",
-            ),
-        ),
+        "forget",
     ],
 )
 def test_inflight_context_stays_prepared_and_next_turn_is_fresh(tmp_path, mutation):

@@ -8,11 +8,13 @@ import pytest
 from context_helpers import combined
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
+    InstructionBaselinePart,
     ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.test import TestModel
 from starlette.testclient import TestClient
@@ -297,3 +299,68 @@ def test_retry_shows_what_the_failed_attempt_recorded_outside_the_observation_bl
         retry = prepare_turn(store, support, today)
         assert ids(retry.receipt_targets) == [entry["id"]]
         assert ids(retry.earlier_observations) == ids(retry.todays_observations) == []
+
+
+def shown(prepared):
+    return prepared.history.entries
+
+
+def test_goal_and_constraint_closed_after_the_context_was_taken_are_referenced(memory_client):
+    store = memory_client.app.state.memory_store
+    conversations = store.conversations
+    achieved = recorded(memory_client, goal("Finish a half marathon"))
+    ended = recorded(memory_client, constraint("No running until the calf heals"))
+    corrected = recorded(memory_client, goal("Swim 2 km"))
+    long_closed = recorded(
+        memory_client, goal("Old goal", closed_on=date(2026, 9, 1), outcome="withdrawn")
+    )
+    still_open = recorded(memory_client, goal("Ride 100 km"))
+
+    def close(entry, **changes):
+        data = entry["data"] | changes
+        result = memory_client.patch(
+            f"/api/memory/{entry['id']}",
+            json={"expected_revision": entry["revision"], "data": data},
+        )
+        assert result.status_code == 200
+
+    def finish(source, snapshot):
+        parts = [InstructionBaselinePart(instructions=[])] if snapshot else []
+        conversations.finish_run(
+            source.run_id,
+            "completed",
+            [ModelResponse(parts=[TextPart("Noted")])],
+            ModelRequest(parts=[UserPromptPart("As sent"), *parts]),
+        )
+
+    def prepare(thread):
+        source = current_source(memory_client, thread, "What now?")
+        return source, prepare_turn(store, source, TODAY)
+
+    thread = conversations.create_thread()["id"]
+    source, before = prepare(thread)
+    assert before.history.entries == []
+    finish(source, snapshot=True)
+
+    close(achieved, closed_on="2026-10-14", outcome="achieved")
+    close(ended, ended_on="2026-10-14")
+    close(corrected, statement="Swim 3 km")
+    close(long_closed, statement="Old goal, reworded")
+    later = recorded(memory_client, goal("Short-lived goal"))
+    close(later, closed_on="2026-10-14", outcome="withdrawn")
+
+    # They stay listed for as long as the thread continues from that context.
+    for _ in range(2):
+        source, prepared = prepare(thread)
+        assert set(ids(prepared.required)) == {corrected["id"], still_open["id"]}
+        assert {e["id"]: (e["status"], e["closed_on"], e["ended_on"]) for e in shown(prepared)} == {
+            achieved["id"]: ("achieved", "2026-10-14", None),
+            ended["id"]: ("ended", None, "2026-10-14"),
+        }
+        finish(source, snapshot=False)
+
+    # A context taken now never held them as open, so a restarted or a new thread leaves them out.
+    source, _ = prepare(thread)
+    finish(source, snapshot=True)
+    assert shown(prepare(thread)[1]) == []
+    assert shown(prepare(conversations.create_thread()["id"])[1]) == []

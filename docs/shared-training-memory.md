@@ -76,6 +76,9 @@ transfers. If required memory alone does not fit, the turn fails before the mode
 visible message; the prompt is kept and retry works once memory is managed or the allowance
 raised. Observations that do not fit are left out; they stay reachable through the search tool.
 
+A constraint or goal that was ended or closed after the thread's context was taken stays listed among
+the referenced entries, with its status. Otherwise the thread would only see it disappear.
+
 History starts at the thread's first message. When it no longer fits its allowance, the start moves
 forward to a turn from which it fits half of it, and stays there until the allowance is full again.
 Moving the start on every message would change the beginning of every request, so the provider's
@@ -106,7 +109,13 @@ summary therefore knows about the running ban and the May goal. The reading half
 A correction appends a revision; earlier revisions keep their wording, dates and sources and
 stay visible in the entry's history. Changing an entry's kind is a correction like any other.
 
-Forgetting deletes every revision and topic and keeps only the id and timestamps. Transcripts
+Forgetting deletes every revision and topic and keeps only the id and timestamps. Chat threads
+continue from the context they were sent earlier, so the next message of every thread starts from a
+[new context](application-components.md#context-restarts) without the entry. The run that forgets it
+finishes with the context it has. The context saved with earlier messages is not rewritten, but it is
+no longer sent.
+
+Transcripts
 stay as they were, including tool results that showed the entry; selected history carries the
 withdrawal notice described above. Forgetting does not reach backups, duplicates or anything
 already sent to a model provider. A forgotten id never returns; new evidence creates a new entry.

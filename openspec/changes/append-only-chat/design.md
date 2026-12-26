@@ -254,9 +254,10 @@ some other condition restarted the thread. The retry leaves no trace in the retu
 
 So the app computes a fingerprint when a run starts: the SHA-256 of the fixed instruction text
 and of every tool definition (name, description and parameter schema, ordered by name). The
-tools are the app's own and those the tool server lists; the toolset's `list_tools()` returns
-them and caches the result until the server announces a change. If the tool server cannot be
-reached, the run fails as it does today.
+tools are the app's own and those the tool server lists. The toolset forgets its tool list when its
+last user disconnects, so the app keeps it connected from the fingerprint to the end of the run, and
+the run reuses the list. If the tool server cannot be reached, the run fails as it does today; the
+required memory budget is checked first, so its message is not hidden.
 
 The fingerprint is saved on the thread together with the run's messages whenever the run took a
 new snapshot. A run whose fingerprint differs from the stored one restarts the context.
@@ -345,8 +346,8 @@ they stay in the message JSON.
   message.
 - [Every upgrade that touches instructions or tools restarts all threads once] → One uncached
   request per thread on its next message; threads idle that long have a cold cache anyway.
-- [The fingerprint adds a tool listing before each run] → Served from the toolset's cache after
-  the first call.
+- [The fingerprint needs the tool list before each run] → The run lists the tools anyway; it reuses
+  the same connection and list.
 - [Unverified by the spike] → Attachments in the new save path, and the real provider's behaviour.
   Each has a task; the live check needs approval.
 

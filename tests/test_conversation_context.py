@@ -30,8 +30,9 @@ from starlette.testclient import TestClient
 from test_conversation_api import create_thread, wait_for_status
 from test_memory_api import constraint, goal, observation, record, recorded, source
 
+from training_ai.context_start import continued_messages
 from training_ai.conversation_api import create_conversation_app
-from training_ai.conversation_context import HistoryPool, from_context_start, prepare_turn
+from training_ai.conversation_context import HistoryPool, prepare_turn
 from training_ai.memory_context import compact
 from training_ai.memory_models import (
     MemoryContextLimit,
@@ -677,7 +678,7 @@ def test_only_the_latest_snapshot_is_continued_and_reasoning_before_it_is_left_o
 
     messages = [*turn(1, snapshot()), *turn(2, snapshot()), *turn(3)]
     original = ModelMessagesTypeAdapter.dump_json(messages)
-    loaded = from_context_start(messages)
+    loaded = continued_messages(messages)
     assert ModelMessagesTypeAdapter.dump_json(messages) == original
     assert loaded[4:] == messages[4:]
     # OpenAI rejects a call or text that names its stored item without the reasoning before it.
@@ -689,7 +690,7 @@ def test_only_the_latest_snapshot_is_continued_and_reasoning_before_it_is_left_o
     ]
     assert loaded[1].parts[0].tool_call_id == loaded[2].parts[0].tool_call_id == "call-1"
 
-    without = from_context_start([*turn(1), *turn(2)])
+    without = continued_messages([*turn(1), *turn(2)])
     assert not any(isinstance(p, ThinkingPart) for m in without for p in m.parts)
     assert user_prompts(without) == ["Question 1", "Question 2"]
 

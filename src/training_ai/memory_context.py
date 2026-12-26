@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -98,7 +98,8 @@ def enforce_budget(payload: Any, budget: int, what: str = "Required memory") -> 
         )
 
 
-def _is_required(entry: MemoryEntry, today: date) -> bool:
+def is_required(entry: Mapping[str, Any] | sqlite3.Row, today: date) -> bool:
+    """Whether a constraint applies or a goal is open on a day."""
     if entry["kind"] == "constraint":
         return not entry["ended_on"] or entry["ended_on"] > today.isoformat()
     return entry["kind"] == "goal" and not entry["closed_on"]
@@ -109,7 +110,7 @@ def select_required(selection: Selection) -> Pool:
     pool = Pool()
     snapshot = selection.snapshot
     for entry in sorted(snapshot.entries(), key=lambda e: e["id"]):
-        if _is_required(entry, snapshot.today):
+        if is_required(entry, snapshot.today):
             selection.add(pool, entry["id"])
     return pool
 

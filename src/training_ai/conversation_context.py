@@ -2,8 +2,8 @@
 
 import json
 import sqlite3
-from collections.abc import Iterator
-from dataclasses import dataclass, field, replace
+from collections.abc import Collection, Iterator
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 from uuid import UUID
@@ -13,14 +13,16 @@ from pydantic_ai.messages import (
     InstructionBaselinePart,
     ModelMessage,
     ModelMessagesTypeAdapter,
-    ModelRequest,
-    TextPart,
-    ThinkingPart,
-    ToolCallPart,
 )
 
 from training_ai import attachments
 from training_ai.attachments import Attachment
+from training_ai.context_start import (
+    closed_since,
+    context_time,
+    continued_messages,
+    has_snapshot,
+)
 from training_ai.memory_context import (
     Pool,
     Selection,
@@ -169,11 +171,33 @@ def select_receipts(selection: Selection, source: MemorySource) -> tuple[list[Pa
     return receipts, targets
 
 
+def _select_required_context(
+    selection: Selection, source: MemorySource, limits: MemoryLimits
+) -> tuple[Pool, list[Payload], Pool]:
+    """Required memory and this message's receipts, which must fit their budget together."""
+    required = select_required(selection)
+    receipts, targets = select_receipts(selection, source)
+    enforce_budget(
+        required_payload(required, receipts, targets),
+        limits.required_budget,
+        "Required memory or retry context",
+    )
+    return required, receipts, targets
+
+
+def check_required_context(
+    store: MemoryStore, source: MemorySource, today: date, limits: MemoryLimits
+) -> None:
+    """Raise `MemoryContextLimit` when the run cannot be prepared, before it needs anything else."""
+    with open_snapshot(store, today) as snapshot:
+        _select_required_context(Selection(snapshot), source, limits)
+
+
 def load_turns(
     db: sqlite3.Connection, source: MemorySource
-) -> tuple[list[Turn], Payload, list[Attachment]]:
-    """Completed earlier turns as (sequence, payload) lists, the current message payload and its
-    attachments. Earlier attachments become placeholder text, never content."""
+) -> tuple[list[Turn], Payload, dict[int, list[Attachment]]]:
+    """Completed earlier turns as (sequence, payload) lists, the current message payload and the
+    thread's attachments by message. Earlier attachments become placeholder text, never content."""
     rows = db.execute(
         "SELECT sequence, payload FROM messages WHERE thread_id=? AND sequence<=? ORDER BY sequence",
         (source.thread_id, source.sequence),
@@ -205,7 +229,7 @@ def load_turns(
         for turn in turns
         if turn[0][0] in completed_sources and _complete([p for _, p in turn])
     ]
-    return completed, current, files.get(source.sequence, [])
+    return completed, current, files
 
 
 def turn_refs(db: sqlite3.Connection, thread_id: str, turn: Turn) -> set[str]:
@@ -222,37 +246,6 @@ def turn_refs(db: sqlite3.Connection, thread_id: str, turn: Turn) -> set[str]:
             )
         )
     return refs
-
-
-def _has_snapshot(message: ModelMessage) -> bool:
-    return any(isinstance(part, InstructionBaselinePart) for part in message.parts)
-
-
-def from_context_start(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """The earlier messages as a run continues them.
-
-    The latest context snapshot marks the context start: the messages from there on were produced
-    with the context the library still sends, so they stay as they are. Earlier ones lose their
-    snapshots, so the library continues from the latest, and their reasoning, which a provider may
-    reject after the start of the request has changed."""
-    start = max((i for i, m in enumerate(messages) if _has_snapshot(m)), default=len(messages))
-    return [_before_context_start(m) for m in messages[:start]] + messages[start:]
-
-
-def _before_context_start(message: ModelMessage) -> ModelMessage:
-    if isinstance(message, ModelRequest):
-        parts = [p for p in message.parts if not isinstance(p, InstructionBaselinePart)]
-        return replace(message, parts=parts)
-    # OpenAI rejects an output item that names its stored ID without the reasoning item before it.
-    # Without the ID the same text or call is sent as plain input. Tool call IDs are separate.
-    return replace(
-        message,
-        parts=[
-            replace(p, id=None) if isinstance(p, TextPart | ToolCallPart) else p
-            for p in message.parts
-            if not isinstance(p, ThinkingPart)
-        ],
-    )
 
 
 def _history_projection(models: list[ModelMessage]) -> list[Payload]:
@@ -283,7 +276,9 @@ def _recorded_in_thread(db: sqlite3.Connection, thread_id: str) -> dict[str, int
 class ReplayedTurn:
     """One earlier turn and what selection needs to know about it."""
 
-    start: int  # The sequence of its user message.
+    sequence: int  # Of its user message.
+    has_snapshot: bool
+    has_attachments: bool
     models: list[ModelMessage]
     projection: list[Payload]
     refs: set[str]
@@ -292,7 +287,7 @@ class ReplayedTurn:
 
 @dataclass(frozen=True)
 class ThreadContext:
-    """What a run gets from its thread."""
+    """What a run gets from its thread; the messages are as the run continues them."""
 
     todays_observations: Pool
     history: HistoryPool
@@ -307,7 +302,12 @@ def _history_start(db: sqlite3.Connection, thread_id: str) -> int | None:
 
 
 def select_thread_context(
-    selection: Selection, source: MemorySource, turns: list[Turn], limits: MemoryLimits
+    selection: Selection,
+    source: MemorySource,
+    turns: list[Turn],
+    attached: Collection[int],
+    limits: MemoryLimits,
+    fingerprint: str | None,
 ) -> ThreadContext:
     """The turns from the thread's history start with the entries they reference, and today's
     observations.
@@ -315,6 +315,7 @@ def select_thread_context(
     The start stays put while the history fits its budget, so that each request extends the
     previous one. When it does not fit, the start moves to the earliest turn from which the
     history fits half the budget, or to the current message when even the newest turn does not.
+    Moving it restarts the thread's context, as do the conditions of `context_time`.
 
     The pools depend on which turns are replayed: an entry recorded in this thread is left out when
     a tool result in one of them shows its current revision. A failed attempt's tool results are
@@ -328,13 +329,18 @@ def select_thread_context(
         models = ModelMessagesTypeAdapter.validate_python([p for _, p in turn])
         return ReplayedTurn(
             turn[0][0],
+            has_snapshot(models[0]),
+            turn[0][0] in attached,
             models,
             _history_projection(models),
             turn_refs(snapshot.db, source.thread_id, turn),
             _shown_revisions(turn),
         )
 
-    def replaying(replayed: list[ReplayedTurn], start: int | None) -> ThreadContext:
+    def replaying(
+        replayed: list[ReplayedTurn], start: int | None, taken: str | None = None
+    ) -> ThreadContext:
+        """The context for these turns, continued from when it was taken or restarted."""
         shown = {revision for turn in replayed for revision in turn.shown}
         trial = selection.fork()
         trial.supplied.update(e for e, revision in recorded.items() if (e, revision) in shown)
@@ -346,10 +352,14 @@ def select_thread_context(
         )
         history = HistoryPool(messages=[m for turn in replayed for m in turn.projection])
         # Ordered by ID, so an entry that another turn mentions again leaves the block unchanged.
-        for entry_id in sorted({ref for turn in replayed for ref in turn.refs}):
+        refs = {ref for turn in replayed for ref in turn.refs}
+        if taken is not None:
+            refs |= closed_since(snapshot.db, taken, zone)
+        for entry_id in sorted(refs):
             trial.add(history, entry_id)
+        messages = [m for turn in replayed for m in turn.models]
         return ThreadContext(
-            observations, history, [m for turn in replayed for m in turn.models], start
+            observations, history, continued_messages(messages, restart=taken is None), start
         )
 
     def cost(context: ThreadContext) -> int:
@@ -357,12 +367,19 @@ def select_thread_context(
 
     start = _history_start(snapshot.db, source.thread_id)
     replayed = [load(turn) for turn in turns if start is None or turn[0][0] >= start]
-    context = replaying(replayed, start)
+    taken = context_time(
+        snapshot.db,
+        source.thread_id,
+        [turn.sequence for turn in replayed if turn.has_snapshot],
+        [turn.sequence for turn in replayed if turn.has_attachments],
+        fingerprint,
+    )
+    context = replaying(replayed, start, taken)
     if not replayed or cost(context) <= limits.history_budget:
         return context
     context = replaying([], source.sequence)
     for i in reversed(range(len(replayed))):
-        candidate = replaying(replayed[i:], replayed[i].start)
+        candidate = replaying(replayed[i:], replayed[i].sequence)
         if cost(candidate) > limits.history_budget // 2:
             break
         context = candidate
@@ -375,32 +392,32 @@ def _recorded_before(entry: MemoryEntry, today: date, zone: ZoneInfo) -> bool:
 
 
 def prepare_turn(
-    store: MemoryStore, source: MemorySource, today: date, limits: MemoryLimits | None = None
+    store: MemoryStore,
+    source: MemorySource,
+    today: date,
+    limits: MemoryLimits | None = None,
+    fingerprint: str | None = None,
 ) -> PreparedTurn:
-    """Read identities, receipts, current revisions and original messages atomically."""
+    """Read identities, receipts, current revisions and original messages atomically.
+
+    `fingerprint` describes the run's fixed instructions and tools; the thread's context restarts
+    when they are not the ones it was taken with."""
     limits = limits or MemoryLimits()
     zone = ZoneInfo(source.timezone)
     with open_snapshot(store, today) as snapshot:
         selection = Selection(snapshot)
-        required = select_required(selection)
-        receipts, targets = select_receipts(selection, source)
-        enforce_budget(
-            required_payload(required, receipts, targets),
-            limits.required_budget,
-            "Required memory or retry context",
-        )
+        required, receipts, targets = _select_required_context(selection, source, limits)
         earlier = select_observations(
             selection,
             limits.observation_days,
             limits.observation_budget,
             lambda entry: _recorded_before(entry, today, zone),
         )
-        turns, current, current_files = load_turns(snapshot.db, source)
-        thread = select_thread_context(selection, source, turns, limits)
+        turns, current, files = load_turns(snapshot.db, source)
+        thread = select_thread_context(selection, source, turns, files, limits, fingerprint)
         plan_receipts = receipts_in(snapshot.db, source.thread_id, source.sequence)
     return PreparedTurn(
-        messages=from_context_start(thread.messages)
-        + ModelMessagesTypeAdapter.validate_python([current]),
+        messages=thread.messages + ModelMessagesTypeAdapter.validate_python([current]),
         required=required,
         receipts=receipts,
         receipt_targets=targets,
@@ -408,6 +425,6 @@ def prepare_turn(
         todays_observations=thread.todays_observations,
         history=thread.history,
         history_start=thread.history_start,
-        attachments=current_files,
+        attachments=files.get(source.sequence, []),
         plan_receipts=plan_receipts,
     )

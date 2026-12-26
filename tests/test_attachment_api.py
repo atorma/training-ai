@@ -5,7 +5,7 @@ import hashlib
 import json
 
 import pytest
-from context_helpers import APPENDED, user_prompts
+from context_helpers import user_prompts
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
     BinaryContent,
@@ -16,7 +16,14 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 from starlette.testclient import TestClient
-from test_conversation_api import create_thread, stream_response, wait_for_status
+from test_conversation_api import (
+    ReasoningModel,
+    assert_extends,
+    assert_restarted,
+    create_thread,
+    stream_response,
+    wait_for_status,
+)
 
 from training_ai.conversation_api import create_conversation_app
 from training_ai.training_agent import build_conversation_agent
@@ -313,17 +320,13 @@ def test_attachment_only_turn_sends_no_empty_text(client, model):
     assert [b.data for b in binaries(model.requests[0])] == [PDF]
 
 
-def test_saved_context_keeps_attachment_bytes_out_and_follows_the_placeholder(tmp_path):
+def test_saved_context_keeps_attachment_bytes_out(tmp_path):
     """The chat agent's context parts are saved on the message that carried the files."""
-    from test_memory_api import goal, recorded
-
     model = RecordingModel()
     agent = build_conversation_agent(model.agent().model)
     with TestClient(create_conversation_app(agent, tmp_path / "chat.sqlite3")) as client:
         thread_id = create_thread(client)
         for text, data in (("What is planned?", PDF), ("", PNG)):
-            # Each message has changed context, so the second one saves an update.
-            recorded(client, goal(f"Fictional goal for {len(data)} bytes"))
             name, kind = ("week.pdf", "application/pdf") if data is PDF else ("w.png", "image/png")
             sent = upload(client, data, name, kind).json()
             client.post(
@@ -335,17 +338,31 @@ def test_saved_context_keeps_attachment_bytes_out_and_follows_the_placeholder(tm
             [prompt] = [m["payload"] for m in messages if m.get("attachments", [{}])[0] == sent]
             # Exactly the user's own text, then what the library recorded: no labels, no bytes.
             assert prompt["parts"][0]["content"] == text
-            recorded_kinds = {p["part_kind"] for p in prompt["parts"][1:]}
-            assert recorded_kinds == {
-                "instruction-baseline" if data is PDF else "instruction-delta"
-            }
+            assert [p["part_kind"] for p in prompt["parts"][1:]] == ["instruction-baseline"]
             for raw in (PDF, PNG):
                 assert base64.b64encode(raw).decode()[:40] not in json.dumps(messages)
         client.post(f"/api/threads/{thread_id}/messages", json={"text": "Thanks"})
         wait_for_status(client, thread_id)
     prompts = user_prompts(model.requests[-1])
     assert [p.split(" ")[0] for p in prompts] == ["What", "[Attachment", "[Attachment", "Thanks"]
-    # The update keeps its place after the message, where it was when the files were sent.
-    second_turn = [str(p.content) for p in model.requests[-1][2].parts]
-    assert second_turn[0] == prompts[2] and len(second_turn) > 1
-    assert all(text.startswith(APPENDED) for text in second_turn[1:])
+
+
+def test_message_after_attachments_restarts_the_context(tmp_path):
+    model = ReasoningModel()
+    agent = build_conversation_agent(FunctionModel(stream_function=model.respond))
+    with TestClient(create_conversation_app(agent, tmp_path / "chat.sqlite3")) as client:
+        thread_id = create_thread(client)
+        sent = upload(client).json()
+        for text, ids in (("Hello", []), ("Read this", [sent["id"]]), ("And?", []), ("Ok", [])):
+            client.post(
+                f"/api/threads/{thread_id}/messages", json={"text": text, "attachment_ids": ids}
+            )
+            wait_for_status(client, thread_id)
+    with_file, after, later = model.requests[-3:]
+    # The files' own turn continues the thread; the next one replays a placeholder instead.
+    assert "thinking" in [kind for kind, _ in with_file[1]]
+    assert_restarted(after)
+    prompts = [content for kind, content in after[1] if kind == "user-prompt"]
+    assert prompts[0:2] == ["Hello", "Read this"] and prompts[3] == "And?"
+    assert prompts[2].startswith(f"[Attachment {sent['id']}: week-plan.pdf")
+    assert_extends(after, later)
